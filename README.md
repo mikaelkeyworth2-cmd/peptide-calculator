@@ -8,7 +8,7 @@ A small, offline-capable web app for peptide reconstitution and dose math, a dos
 - **Calculator:** vial size, bacteriostatic water and dose give concentration and syringe units to draw, with a syringe diagram. Supports blends.
 - **Planner:** protocols with dose steps (titrate dose and/or frequency per step) and a calendar.
 - **Today:** log doses, skips and undo.
-- **Inventory:** vials, BAC water, syringes, swabs, with projected run-out and reorder warnings.
+- **Inventory:** vials, BAC water, syringe types (injection and reconstitution/mixing, including your own custom types with gauge, needle length and pack size), swabs, with projected run-out and reorder warnings. Logging a dose uses one injection syringe; Reconstitute… uses one mixing syringe (both undoable).
 - **Notifications (optional):** Settings → Notifications switches on dose reminders and reorder alerts (off by default; your browser asks permission only then). There is also a calendar export (.ics with alarms for every planned dose). Browser notifications only fire while the app is open or recently used, so use the calendar export for reminders that must always arrive.
 
 ## Privacy

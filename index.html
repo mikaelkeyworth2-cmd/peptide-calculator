@@ -102,6 +102,9 @@ label.chk input{width:20px;height:20px;accent-color:var(--accent)}
 .seg button:last-child{border-right:0}
 .seg button[aria-pressed="true"]{background:var(--accent);color:var(--accent-ink);font-weight:600}
 .chips{display:flex;gap:6px;flex-wrap:wrap}
+#inv-syringes{scroll-margin-top:64px}
+.sub-title{font-size:.86rem;font-weight:600;color:var(--muted);margin:10px 2px 6px;text-transform:none}
+.inj-pick select{width:auto;min-width:0;max-width:100%;padding:4px 8px;font-size:.85rem;margin-left:4px}
 .chip{border:1px solid var(--border-strong);background:var(--surface);border-radius:999px;padding:5px 12px;cursor:pointer;font-size:.9rem}
 .chip[aria-pressed="true"]{background:var(--accent);border-color:var(--accent);color:var(--accent-ink)}
 .pill{display:inline-block;border-radius:999px;padding:1px 9px;font-size:.78rem;font-weight:600;background:var(--subtle);color:var(--muted);border:1px solid var(--border);white-space:nowrap}
@@ -223,7 +226,9 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 const PepCore = (function () {
   'use strict';
 
-  const SCHEMA_VERSION = 2; // v2: titration steps may override frequency / dose times and carry per-slot doses
+  const SCHEMA_VERSION = 3; // v2: titration steps may override frequency / dose times and carry per-slot doses.
+  // v3: `needles` (stock per calculator syringe type) became `syringes`: user-defined syringe types (injection or reconstitution) each with its own stock.
+  //     The bump is needed because a v2 app would read a reconstitution syringe as injection stock and deduct it on every dose.
 
   // ---------- Reference data (vial sizes / compositions only; never doses) ----------
   const SYRINGES = [
@@ -233,6 +238,13 @@ const PepCore = (function () {
     { id: 'u40-1', label: 'U-40 · 1 mL', upm: 40, cap: 40 },
   ];
   const DEFAULT_SYRINGE_ID = 'u100-1';
+  /** Purposes of a tracked syringe type (inventory). Injection syringes are deducted per logged dose, reconstitution syringes per mixed vial. */
+  const SYRINGE_PURPOSES = [{ id: 'injection', label: 'Injection (insulin)' }, { id: 'recon', label: 'Reconstitution (mixing)' }];
+  const DEFAULT_RECON_ID = 'recon-3ml-23g';
+  /** Seeded reconstitution syringe type (the owner's 3 mL Luer lock, 23G 1" needle, 30-pack). Quantity starts at 0 so the user enters their own stock. */
+  function defaultReconType() {
+    return { id: DEFAULT_RECON_ID, name: '3 mL Luer lock, 23G 1" (25 mm)', purpose: 'recon', capMl: 3, gauge: 23, length: '1" (25 mm)', scale: null, packSize: 30, count: 0, reorderAt: null, note: 'Individually wrapped' };
+  }
   const PRESETS = [
     { name: 'BPC-157', vials: [5, 10] },
     { name: 'TB-500', vials: [5, 10] },
@@ -434,10 +446,64 @@ const PepCore = (function () {
   }
 
   // ---------- Logging (ledger: every taken dose records exactly what it deducted, so edit/undo are exact) ----------
-  function pickNeedle(state, syringeId, preferredId) {
-    if (preferredId) { const n = state.needles.find(function (x) { return x.id === preferredId; }); if (n) return n; }
-    const ofType = state.needles.filter(function (x) { return x.type === syringeId; });
-    return ofType.find(function (x) { return x.count > 0; }) || ofType[0] || null;
+  // ---------- Syringe types (inventory) ----------
+  function upmOf(t) { return t && t.scale === 'u40' ? 40 : 100; }
+  /** The calculator syringe (units scale + capacity) an injection type matches, or null (reconstitution types / unusual capacities). */
+  function calcIdFor(t) {
+    if (!t || t.purpose !== 'injection') return null;
+    const upm = upmOf(t);
+    const m = SYRINGES.find(function (s) { return s.upm === upm && Math.abs(s.cap / s.upm - t.capMl) < 1e-9; });
+    return m ? m.id : null;
+  }
+  function syringeTypeById(state, id) { return id ? (state.syringes || []).find(function (x) { return x.id === id; }) || null : null; }
+  function injectionTypes(state) { return (state.syringes || []).filter(function (x) { return x.purpose === 'injection'; }); }
+  function reconTypes(state) { return (state.syringes || []).filter(function (x) { return x.purpose === 'recon'; }); }
+  /** Can this injection type measure doses for a protocol that uses calculator syringe `calcId`? (same calculator syringe, or same units scale when the capacity is non-standard) */
+  function injCompatible(t, calcId) {
+    if (!t || t.purpose !== 'injection') return false;
+    const c = calcIdFor(t);
+    return c ? c === calcId : upmOf(t) === syringeById(calcId).upm;
+  }
+  function syringeSpec(t) {
+    const parts = [];
+    if (t.purpose === 'injection') parts.push(t.scale === 'u40' ? 'U-40' : 'U-100');
+    if (t.capMl > 0) parts.push(fmt(t.capMl, 2) + ' mL');
+    if (t.gauge > 0) parts.push(fmt(t.gauge, 0) + 'G');
+    if (t.length) parts.push(t.length);
+    return parts.join(' · ');
+  }
+  function syringeLabel(t) { return t ? (t.name || syringeSpec(t) || 'Syringe') : 'Syringe'; }
+  /**
+   * Injection syringe type a dose of protocol p will use when the user does not pick one:
+   * last one used for this protocol -> the protocol's own preference -> last injection type used anywhere (if it suits this protocol's syringe)
+   * -> a type matching the protocol's syringe (one with stock first). Returns null when nothing suits.
+   */
+  function defaultInjFor(state, p) {
+    const meta = state.meta || {};
+    const ok = function (id) { const t = syringeTypeById(state, id); return t && t.purpose === 'injection' ? t : null; };
+    const byP = ok(meta.lastInjBy && meta.lastInjBy[p.id]); if (byP) return byP;
+    const pref = ok(p.needleId); if (pref) return pref;
+    const last = ok(meta.lastInj); if (last && injCompatible(last, p.syringeId)) return last;
+    const fit = injectionTypes(state).filter(function (t) { return injCompatible(t, p.syringeId); });
+    return fit.find(function (t) { return t.count > 0; }) || fit[0] || null;
+  }
+  /** Injection type for a dose: an explicit pick (preferredId) wins, otherwise defaultInjFor. */
+  function pickNeedle(state, p, preferredId) {
+    if (preferredId) { const t = syringeTypeById(state, preferredId); if (t && t.purpose === 'injection') return t; }
+    return defaultInjFor(state, p);
+  }
+  /** Reconstitution type preselected when mixing: the last one used ('none' if the user chose none last time), else the first with stock, else the first. */
+  function defaultRecon(state) {
+    const meta = state.meta || {};
+    if (meta.lastRecon === 'none') return null;
+    const last = syringeTypeById(state, meta.lastRecon); if (last && last.purpose === 'recon') return last;
+    const r = reconTypes(state);
+    return r.find(function (t) { return t.count > 0; }) || r[0] || null;
+  }
+  function rememberInj(state, p, id) {
+    if (!state.meta) state.meta = {};
+    if (!state.meta.lastInjBy || typeof state.meta.lastInjBy !== 'object') state.meta.lastInjBy = {};
+    state.meta.lastInj = id; state.meta.lastInjBy[p.id] = id;
   }
   function revertLog(state, key) {
     const l = state.logs[key];
@@ -445,7 +511,7 @@ const PepCore = (function () {
     if (l.status === 'taken') {
       const v = l.vialId ? state.vials.find(function (x) { return x.id === l.vialId; }) : null;
       if (v && l.ded) l.ded.forEach(function (d, i) { v.remaining[i] += d; });
-      const n = l.needleId ? state.needles.find(function (x) { return x.id === l.needleId; }) : null;
+      const n = l.needleId ? syringeTypeById(state, l.needleId) : null;
       if (n) n.count += 1;
       const s = l.swabId ? state.swabs.find(function (x) { return x.id === l.swabId; }) : null;
       if (s) s.count += 1;
@@ -453,7 +519,7 @@ const PepCore = (function () {
     delete state.logs[key];
   }
   /**
-   * entry: {protocolId, date, slot, status:'taken'|'skipped', doseMcg?, time?, note?, vialId? (override), useNeedle?, needleId? (override)}
+   * entry: {protocolId, date, slot, status:'taken'|'skipped', doseMcg?, time?, note?, vialId? (override), useNeedle?, needleId? (injection syringe type id; override)}
    * Replaces any existing log for the same slot (reverting its deductions first).
    */
   function setLog(state, entry) {
@@ -478,8 +544,9 @@ const PepCore = (function () {
         log.vialId = v.id; log.ded = ded;
       }
       if (entry.useNeedle !== false && p.useNeedle !== false) {
-        const n = pickNeedle(state, p.syringeId, entry.needleId !== undefined ? entry.needleId : p.needleId);
+        const n = pickNeedle(state, p, entry.needleId);
         if (n && n.count > 0) { n.count -= 1; log.needleId = n.id; }
+        if (n && (log.needleId || entry.needleId)) rememberInj(state, p, n.id);
       }
       if (state.settings.swabPerDose && entry.useNeedle !== false) {
         const s = state.swabs.find(function (x) { return x.count > 0; });
@@ -502,7 +569,12 @@ const PepCore = (function () {
       return p.stockId === stockItem.id || (!p.stockId && productKey(p.comps || []) === key) || (cur && productKey(cur.comps) === key);
     });
   }
-  /** Move one unopened vial to a reconstituted vial; deduct BAC water. Throws Error with a user-readable message. */
+  /**
+   * Move one unopened vial to a reconstituted vial; deduct BAC water and (optionally) one reconstitution syringe.
+   * o: {stockId, bacMl, bacId?, reconSyringeId? (type id, or ''/null/undefined for none), mixedOn, expiry?, location?, linkProtocols?}
+   * Everything deducted is recorded on the vial (`vial.mix`), so undoReconstitute / setVialReconSyringe restore stock exactly.
+   * Throws Error with a user-readable message.
+   */
   function reconstitute(state, o) {
     const s = state.stock.find(function (x) { return x.id === o.stockId; });
     if (!s) throw new Error('Stock item not found');
@@ -513,17 +585,71 @@ const PepCore = (function () {
       bac = state.bac.find(function (x) { return x.id === o.bacId; });
       if (bac && bac.remainingMl + 1e-9 < o.bacMl) throw new Error('That BAC water bottle only has ' + fmt(bac.remainingMl, 2) + ' mL left');
     }
+    let syr = null;
+    if (o.reconSyringeId) {
+      syr = syringeTypeById(state, o.reconSyringeId);
+      if (!syr || syr.purpose !== 'recon') throw new Error('Choose a reconstitution syringe type, or “none”');
+    }
     s.count -= 1;
-    if (bac) bac.remainingMl = Math.max(0, Math.round((bac.remainingMl - o.bacMl) * 1e6) / 1e6);
+    let bacUsed = 0;
+    if (bac) { const before = bac.remainingMl; bac.remainingMl = Math.max(0, Math.round((bac.remainingMl - o.bacMl) * 1e6) / 1e6); bacUsed = before - bac.remainingMl; }
+    let syrUsed = null;
+    if (syr && syr.count > 0) { syr.count -= 1; syrUsed = syr.id; }
+    if (!state.meta) state.meta = {};
+    state.meta.lastRecon = syr ? syr.id : 'none';
     const v = {
       id: uid(), name: s.name, productId: s.id, comps: s.comps.map(function (c) { return { name: c.name, mg: c.mg }; }),
       remaining: s.comps.map(function (c) { return c.mg; }), bacMl: o.bacMl, mixedOn: o.mixedOn, expiry: o.expiry || null,
       location: o.location !== undefined ? o.location : s.location, note: '', status: 'active',
+      mix: { stockId: s.id, bacId: bac ? bac.id : null, bacUsedMl: bacUsed, syringeId: syrUsed, linked: [] },
     };
     state.vials.push(v);
     let linked = 0;
-    if (o.linkProtocols) linkableProtocols(state, s).forEach(function (p) { p.vialId = v.id; linked++; });
-    return { vial: v, linked: linked };
+    if (o.linkProtocols) linkableProtocols(state, s).forEach(function (p) { v.mix.linked.push({ protocolId: p.id, prevVialId: p.vialId || null }); p.vialId = v.id; linked++; });
+    return { vial: v, linked: linked, syringe: syr, syringeDeducted: !!syrUsed };
+  }
+  /** Taken doses that drew from a vial (they hold deductions that point at it). */
+  function vialLogCount(state, vialId) {
+    return Object.keys(state.logs).filter(function (k) { const l = state.logs[k]; return l.status === 'taken' && l.vialId === vialId; }).length;
+  }
+  /** Reverse a Reconstitute: unopened vial, BAC water and syringe go back exactly; linked protocols point where they did before; the vial is removed. */
+  function undoReconstitute(state, vialId) {
+    const v = state.vials.find(function (x) { return x.id === vialId; });
+    if (!v) throw new Error('Vial not found');
+    if (!v.mix || !v.mix.stockId) throw new Error('This vial was not mixed with “Reconstitute…”, so there is nothing to undo. Use Delete instead.');
+    const n = vialLogCount(state, vialId);
+    if (n) throw new Error(n + ' logged dose' + (n > 1 ? 's draw' : ' draws') + ' from this vial. Remove those logs first, or use Delete.');
+    const out = { stock: false, bac: 0, syringe: false };
+    const s = state.stock.find(function (x) { return x.id === v.mix.stockId; });
+    if (s) { s.count += 1; out.stock = true; }
+    const b = v.mix.bacId ? state.bac.find(function (x) { return x.id === v.mix.bacId; }) : null;
+    if (b && v.mix.bacUsedMl > 0) { b.remainingMl = Math.round((b.remainingMl + v.mix.bacUsedMl) * 1e9) / 1e9; out.bac = v.mix.bacUsedMl; }
+    const t = syringeTypeById(state, v.mix.syringeId);
+    if (t) { t.count += 1; out.syringe = true; }
+    (v.mix.linked || []).forEach(function (l) {
+      const p = state.protocols.find(function (x) { return x.id === l.protocolId; });
+      if (p && p.vialId === v.id) p.vialId = l.prevVialId && state.vials.some(function (x) { return x.id === l.prevVialId; }) ? l.prevVialId : null;
+    });
+    state.protocols.forEach(function (p) { if (p.vialId === v.id) p.vialId = null; });
+    state.vials = state.vials.filter(function (x) { return x.id !== v.id; });
+    return out;
+  }
+  /** Change which reconstitution syringe a vial used (id, or null for none): the old one is returned to stock, the new one deducted. Returns true if one was deducted. */
+  function setVialReconSyringe(state, vialId, syringeId) {
+    const v = state.vials.find(function (x) { return x.id === vialId; });
+    if (!v) throw new Error('Vial not found');
+    if (!v.mix) v.mix = { stockId: null, bacId: null, bacUsedMl: 0, syringeId: null, linked: [] };
+    const want = syringeId || null;
+    if (v.mix.syringeId === want) return !!want;
+    const old = syringeTypeById(state, v.mix.syringeId);
+    if (old) old.count += 1;
+    v.mix.syringeId = null;
+    const t = syringeTypeById(state, want);
+    if (want && (!t || t.purpose !== 'recon')) throw new Error('Choose a reconstitution syringe type, or “none”');
+    if (t && t.count > 0) { t.count -= 1; v.mix.syringeId = t.id; }
+    if (!state.meta) state.meta = {};
+    state.meta.lastRecon = t ? t.id : 'none';
+    return !!v.mix.syringeId;
   }
 
   // ---------- Projections ----------
@@ -554,12 +680,56 @@ const PepCore = (function () {
     res.leftoverMg = rem;
     return res;
   }
-  function neededType(p) { return p.syringeId; }
-  /** Needle supply of one syringe type (all stock items of that type pooled). */
+  /** Injection stock for one calculator syringe (U-100 1 mL etc.): every injection type that matches it, pooled. Kept for the overall view and the v1/v2 tests. */
   function projectNeedleType(state, type, from) {
-    const pool = state.needles.filter(function (n) { return n.type === type; }).reduce(function (a, n) { return a + n.count; }, 0);
-    const pend = pendingDoses(state, from).filter(function (d) { return d.protocol.useNeedle !== false && neededType(d.protocol) === type; });
+    const pool = injectionTypes(state).filter(function (n) { return calcIdFor(n) === type; }).reduce(function (a, n) { return a + n.count; }, 0);
+    const pend = pendingDoses(state, from).filter(function (d) { return d.protocol.useNeedle !== false && d.protocol.syringeId === type; });
     return simulateCount(pool, pend);
+  }
+  /**
+   * Dates on which a vial will need mixing (one per unopened vial opened), walking the schedule of every product that has unopened stock:
+   * open vials of the product are used first, then each unopened vial is mixed on the day the next dose no longer fits.
+   */
+  function reconMixEvents(state, from, pendAll) {
+    const pend = pendAll || pendingDoses(state, from);
+    const out = [];
+    const seen = {};
+    state.stock.forEach(function (s) {
+      const key = productKey(s.comps);
+      if (seen[key]) return; seen[key] = true;
+      const items = state.stock.filter(function (x) { return productKey(x.comps) === key; });
+      let unopened = items.reduce(function (a, x) { return a + x.count; }, 0);
+      if (!(unopened > 0)) return;
+      const pool = s.comps.map(function () { return 0; });
+      state.vials.forEach(function (v) { if (v.status === 'active' && productKey(v.comps) === key) v.remaining.forEach(function (r, i) { pool[i] += Math.max(0, r); }); });
+      const doses = pend.filter(function (d) { return productKey(d.mix.comps) === key; });
+      for (let i = 0; i < doses.length; i++) {
+        const ded = deductions({ comps: s.comps }, doses[i].protocol.doseBy, doses[i].doseMcg);
+        if (ded.some(function (x, k) { return pool[k] - x < -1e-9; })) {
+          if (unopened < 1) break;
+          unopened -= 1; s.comps.forEach(function (c, k) { pool[k] += c.mg; }); out.push({ date: doses[i].date, stockId: s.id });
+          if (ded.some(function (x, k) { return pool[k] - x < -1e-9; })) break; // one vial does not cover one dose: stop
+        }
+        ded.forEach(function (x, k) { pool[k] -= x; });
+      }
+    });
+    out.sort(function (a, b) { return a.date < b.date ? -1 : a.date > b.date ? 1 : 0; });
+    return out;
+  }
+  /**
+   * Projection for one syringe type. Injection: the unlogged doses that would use it by default (see defaultInjFor).
+   * Reconstitution: the projected vial mixes (reconMixEvents), assigned to the default reconstitution type.
+   */
+  function projectSyringe(state, typeId, from, pendAll) {
+    const t = syringeTypeById(state, typeId);
+    if (!t) return { hasSchedule: false, runsOutOn: null, covered: 0 };
+    const pend = pendAll || pendingDoses(state, from);
+    if (t.purpose === 'recon') {
+      const d = defaultRecon(state);
+      return simulateCount(t.count, d && d.id === t.id ? reconMixEvents(state, from, pend) : []);
+    }
+    const mine = pend.filter(function (x) { if (x.protocol.useNeedle === false) return false; const u = defaultInjFor(state, x.protocol); return u && u.id === t.id; });
+    return simulateCount(t.count, mine);
   }
   function projectSwabs(state, from) {
     if (!state.settings.swabPerDose) return { hasSchedule: false, runsOutOn: null, covered: 0 };
@@ -608,16 +778,12 @@ const PepCore = (function () {
     state.bac.forEach(function (b) {
       if (b.reorderAt !== null && b.remainingMl <= b.reorderAt) out.push({ kind: 'bac', id: b.id, label: b.label || 'BAC water', level: b.remainingMl <= 0 ? 'out' : 'low', reason: fmt(b.remainingMl, 1) + ' mL left (reorder at ' + b.reorderAt + ' mL)' });
     });
-    const types = {};
-    state.needles.forEach(function (n) { types[n.type] = true; });
-    state.needles.forEach(function (n) {
-      if (n.reorderAt !== null && n.count <= n.reorderAt) out.push({ kind: 'needle', id: n.id, label: needleLabel(n), level: n.count <= 0 ? 'out' : 'low', reason: n.count + ' left (reorder at ' + n.reorderAt + ')' });
-    });
-    Object.keys(types).forEach(function (t) {
-      const pr = projectNeedleType(state, t, today);
-      if (soon(pr.runsOutOn) && !out.some(function (o) { return o.kind === 'needle' && state.needles.find(function (n) { return n.id === o.id && n.type === t; }); })) {
-        out.push({ kind: 'needle', id: (state.needles.find(function (n) { return n.type === t; }) || {}).id, label: syringeById(t).label + ' syringes', level: 'soon', reason: 'projected to run out on ' + pr.runsOutOn });
-      }
+    const pendAll = (state.syringes || []).length ? pendingDoses(state, today) : [];
+    (state.syringes || []).forEach(function (n) {
+      const what = n.purpose === 'recon' ? 'mixing syringes' : 'injection syringes';
+      if (n.reorderAt !== null && n.count <= n.reorderAt) { out.push({ kind: 'syringe', id: n.id, label: syringeLabel(n), level: n.count <= 0 ? 'out' : 'low', reason: n.count + ' ' + what + ' left (reorder at ' + n.reorderAt + ')' }); return; }
+      const pr = projectSyringe(state, n.id, today, pendAll);
+      if (soon(pr.runsOutOn)) out.push({ kind: 'syringe', id: n.id, label: syringeLabel(n), level: 'soon', reason: n.count + ' ' + what + ' left; projected to run out on ' + pr.runsOutOn + (n.purpose === 'recon' ? ' (next vial to mix)' : '') });
     });
     state.swabs.forEach(function (s) {
       if (s.reorderAt !== null && s.count <= s.reorderAt) out.push({ kind: 'swab', id: s.id, label: s.label || 'Alcohol swabs', level: s.count <= 0 ? 'out' : 'low', reason: s.count + ' left (reorder at ' + s.reorderAt + ')' });
@@ -635,7 +801,7 @@ const PepCore = (function () {
     out.sort(function (a, b) { return rank[a.level] - rank[b.level]; });
     return out;
   }
-  function needleLabel(n) { return syringeById(n.type).label + (n.label ? ' · ' + n.label : ''); }
+  function needleLabel(n) { return syringeLabel(n); } // kept for older callers
 
   // ---------- State: defaults, normalising, validating ----------
   function defaultCalc() {
@@ -649,8 +815,8 @@ const PepCore = (function () {
     return {
       schemaVersion: SCHEMA_VERSION,
       settings: { expiryDays: 28, leadDays: 14, vialLowDoses: 3, swabPerDose: false, theme: 'auto', notifyDoses: false, notifyReorder: false, notifyLeadMin: 0, calIncludeDose: false },
-      meta: { lastExport: null },
-      calc: defaultCalc(), stock: [], vials: [], bac: [], needles: [], swabs: [], protocols: [], logs: {},
+      meta: { lastExport: null, lastInj: null, lastInjBy: {}, lastRecon: null },
+      calc: defaultCalc(), stock: [], vials: [], bac: [], syringes: [defaultReconType()], swabs: [], protocols: [], logs: {},
     };
   }
   function nnum(v) { const n = typeof v === 'number' ? v : parseFloat(v); return Number.isFinite(n) ? n : null; }
@@ -677,9 +843,9 @@ const PepCore = (function () {
     const s = {
       schemaVersion: SCHEMA_VERSION,
       settings: Object.assign({}, d.settings, raw.settings && typeof raw.settings === 'object' ? raw.settings : {}),
-      meta: { lastExport: raw.meta && raw.meta.lastExport ? str(raw.meta.lastExport) : null },
+      meta: { lastExport: raw.meta && raw.meta.lastExport ? str(raw.meta.lastExport) : null, lastInj: null, lastInjBy: {}, lastRecon: null },
       calc: Object.assign(defaultCalc(), raw.calc && typeof raw.calc === 'object' ? raw.calc : {}),
-      stock: [], vials: [], bac: [], needles: [], swabs: [], protocols: [], logs: {},
+      stock: [], vials: [], bac: [], syringes: [], swabs: [], protocols: [], logs: {},
     };
     const arr = function (k) { return Array.isArray(raw[k]) ? raw[k] : []; };
     s.settings.expiryDays = nnum(s.settings.expiryDays) || 28;
@@ -700,17 +866,45 @@ const PepCore = (function () {
       const comps = normComps(x.comps);
       const rem = Array.isArray(x.remaining) ? x.remaining.map(function (r) { return nnum(r) || 0; }) : comps.map(function (c) { return c.mg; });
       while (rem.length < comps.length) rem.push(0);
-      s.vials.push({ id: str(x.id), name: str(x.name), productId: x.productId ? str(x.productId) : null, comps: comps, remaining: rem.slice(0, comps.length), bacMl: nnum(x.bacMl) || 0,
-        mixedOn: isYmd(x.mixedOn) ? x.mixedOn : null, expiry: isYmd(x.expiry) ? x.expiry : null, location: str(x.location), note: str(x.note), status: x.status === 'finished' ? 'finished' : 'active' });
+      const vo = { id: str(x.id), name: str(x.name), productId: x.productId ? str(x.productId) : null, comps: comps, remaining: rem.slice(0, comps.length), bacMl: nnum(x.bacMl) || 0,
+        mixedOn: isYmd(x.mixedOn) ? x.mixedOn : null, expiry: isYmd(x.expiry) ? x.expiry : null, location: str(x.location), note: str(x.note), status: x.status === 'finished' ? 'finished' : 'active' };
+      // v3: what "Reconstitute" deducted (absent on v1/v2 vials and on vials added by hand).
+      if (x.mix && typeof x.mix === 'object') vo.mix = { stockId: x.mix.stockId ? str(x.mix.stockId) : null, bacId: x.mix.bacId ? str(x.mix.bacId) : null, bacUsedMl: Math.max(0, nnum(x.mix.bacUsedMl) || 0), syringeId: x.mix.syringeId ? str(x.mix.syringeId) : null,
+        linked: Array.isArray(x.mix.linked) ? x.mix.linked.filter(function (l) { return l && l.protocolId; }).map(function (l) { return { protocolId: str(l.protocolId), prevVialId: l.prevVialId ? str(l.prevVialId) : null }; }) : [] };
+      s.vials.push(vo);
     });
     arr('bac').forEach(function (x) {
       if (!x || !x.id) return;
       s.bac.push({ id: str(x.id), label: str(x.label), mlEach: nnum(x.mlEach) || 0, bottles: nnum(x.bottles) || 0, remainingMl: Math.max(0, nnum(x.remainingMl) || 0), reorderAt: nnum(x.reorderAt) });
     });
-    arr('needles').forEach(function (x) {
-      if (!x || !x.id) return;
-      s.needles.push({ id: str(x.id), type: SYRINGES.some(function (y) { return y.id === x.type; }) ? x.type : DEFAULT_SYRINGE_ID, label: str(x.label), count: Math.max(0, nnum(x.count) || 0), reorderAt: nnum(x.reorderAt) });
-    });
+    if (raw.schemaVersion < 3) {
+      // v1/v2 -> v3: each old needle stock item (calculator syringe type + optional note) becomes an injection syringe type with the same id,
+      // count and reorder level (so logs and protocol preferences still point at it). The default reconstitution type is added with 0 in stock.
+      arr('needles').forEach(function (x) {
+        if (!x || !x.id) return;
+        const calc = SYRINGES.find(function (y) { return y.id === x.type; }) || syringeById(DEFAULT_SYRINGE_ID);
+        const label = str(x.label).trim();
+        const g = /(\d{2})\s*G\b/i.exec(label);
+        const mm = /(\d+(?:\.\d+)?)\s*mm\b/i.exec(label), inch = /(\d+(?:\/\d+)?(?:\.\d+)?)\s*(?:"|in\b|inch)/i.exec(label);
+        s.syringes.push({ id: str(x.id), name: calc.label + (label ? ' · ' + label : ''), purpose: 'injection', capMl: calc.cap / calc.upm, gauge: g ? +g[1] : null,
+          length: mm ? mm[1] + ' mm' : inch ? inch[1] + '"' : '', scale: calc.upm === 40 ? 'u40' : 'u100', packSize: null, count: Math.max(0, nnum(x.count) || 0), reorderAt: nnum(x.reorderAt), note: '' });
+      });
+      if (!s.syringes.some(function (x) { return x.id === DEFAULT_RECON_ID; })) s.syringes.push(defaultReconType());
+    } else {
+      arr('syringes').forEach(function (x) {
+        if (!x || !x.id || s.syringes.some(function (y) { return y.id === str(x.id); })) return;
+        const purpose = x.purpose === 'recon' ? 'recon' : 'injection';
+        const cap = nnum(x.capMl);
+        s.syringes.push({ id: str(x.id), name: str(x.name).trim(), purpose: purpose, capMl: cap > 0 ? cap : purpose === 'recon' ? 3 : 1, gauge: nnum(x.gauge) > 0 ? nnum(x.gauge) : null, length: str(x.length).trim(),
+          scale: purpose === 'injection' ? (x.scale === 'u40' ? 'u40' : 'u100') : null, packSize: nnum(x.packSize) > 0 ? Math.floor(nnum(x.packSize)) : null,
+          count: Math.max(0, Math.floor(nnum(x.count) || 0)), reorderAt: nnum(x.reorderAt), note: str(x.note) });
+      });
+      const m = raw.meta && typeof raw.meta === 'object' ? raw.meta : {};
+      const has = function (id) { return id && s.syringes.some(function (y) { return y.id === id; }); };
+      s.meta.lastInj = has(m.lastInj) ? str(m.lastInj) : null;
+      if (m.lastInjBy && typeof m.lastInjBy === 'object') Object.keys(m.lastInjBy).forEach(function (k) { if (has(m.lastInjBy[k])) s.meta.lastInjBy[k] = str(m.lastInjBy[k]); });
+      s.meta.lastRecon = m.lastRecon === 'none' ? 'none' : has(m.lastRecon) ? str(m.lastRecon) : null;
+    }
     arr('swabs').forEach(function (x) {
       if (!x || !x.id) return;
       s.swabs.push({ id: str(x.id), label: str(x.label), count: Math.max(0, nnum(x.count) || 0), reorderAt: nnum(x.reorderAt) });
@@ -850,7 +1044,10 @@ const PepCore = (function () {
     basisIndex: basisIndex, basisMg: basisMg, mixTitle: mixTitle, productKey: productKey, resolveMix: resolveMix, mixValid: mixValid, unitsFor: unitsFor, deductions: deductions,
     cycleEnd: cycleEnd, weekOf: weekOf, doseFor: doseFor, doseForSlot: doseForSlot, stepFor: stepFor, freqFor: freqFor, timesFor: timesFor, dosesPerWeek: dosesPerWeek, isScheduled: isScheduled, logKey: logKey, protocolStatus: protocolStatus, stepProblems: stepProblems,
     dosesOn: dosesOn, pendingDoses: pendingDoses, linkableProtocols: linkableProtocols, pickNeedle: pickNeedle, setLog: setLog, clearLog: clearLog, reconstitute: reconstitute,
-    vialDoseCount: vialDoseCount, projectVial: projectVial, projectNeedleType: projectNeedleType, projectSwabs: projectSwabs, projectSupply: projectSupply,
+    undoReconstitute: undoReconstitute, setVialReconSyringe: setVialReconSyringe, vialLogCount: vialLogCount,
+    SYRINGE_PURPOSES: SYRINGE_PURPOSES, DEFAULT_RECON_ID: DEFAULT_RECON_ID, defaultReconType: defaultReconType, calcIdFor: calcIdFor, syringeTypeById: syringeTypeById, injectionTypes: injectionTypes, reconTypes: reconTypes,
+    injCompatible: injCompatible, syringeSpec: syringeSpec, syringeLabel: syringeLabel, defaultInjFor: defaultInjFor, defaultRecon: defaultRecon, rememberInj: rememberInj,
+    vialDoseCount: vialDoseCount, projectVial: projectVial, projectNeedleType: projectNeedleType, projectSyringe: projectSyringe, reconMixEvents: reconMixEvents, projectSwabs: projectSwabs, projectSupply: projectSupply,
     minutesOf: minutesOf, clock12: clock12, atTime: atTime, notifyLead: notifyLead, doseReminders: doseReminders, dueReminders: dueReminders, reorderAlerts: reorderAlerts, buildICS: buildICS,
     vialExpiryState: vialExpiryState, lowStock: lowStock, needleLabel: needleLabel, defaultCalc: defaultCalc, defaultState: defaultState, normalizeState: normalizeState,
   };
@@ -1109,8 +1306,17 @@ const PepCore = (function () {
     h += '<label class="f"><span class="l">Bacteriostatic water added (mL)</span><input type="number" inputmode="decimal" step="any" min="0" id="calc-water" data-calc="water" value="' + esc(c.water) + '"></label>';
     h += '<div class="row"><label class="f"><span class="l" id="calc-dose-label"></span><input type="number" inputmode="decimal" step="any" min="0" data-calc="dose" value="' + esc(c.dose) + '"></label>' +
       '<div class="fit">' + seg('calc-unit', [{ v: 'mcg', l: 'mcg' }, { v: 'mg', l: 'mg' }], c.doseUnit) + '</div></div>';
-    h += '<div><div class="small muted" style="margin-bottom:6px">Syringe</div>' + seg('calc-syringe', C.SYRINGES.map(function (s) { return { v: s.id, l: s.label }; }), c.syringeId) + '</div></div>';
+    h += '<div><div class="small muted" style="margin-bottom:6px">Syringe</div>' + seg('calc-syringe', C.SYRINGES.map(function (s) { return { v: s.id, l: s.label }; }), c.syringeId) + mySyringesHTML(c.syringeId) + '</div></div>';
     return h;
+  }
+  /** Optional link to Inventory: injection syringe types that match a calculator syringe (same scale and capacity) as one-tap chips. */
+  function mySyringesHTML(cur) {
+    const mine = C.injectionTypes(state).filter(function (t) { return C.calcIdFor(t); });
+    if (!mine.length) return '';
+    return '<div class="small muted" style="margin:8px 0 6px">From your inventory</div><div class="chips" id="calc-my-syr">' + mine.map(function (t) {
+      const id = C.calcIdFor(t);
+      return '<button type="button" class="chip" data-action="calc-syringe" data-v="' + id + '" aria-pressed="' + (id === cur) + '" title="' + esc(syringeById(id).label) + '">' + esc(C.syringeLabel(t)) + ' · ' + t.count + '</button>';
+    }).join('') + '</div>';
   }
   function calcResultsHTML(m) {
     const r = m.r;
@@ -1304,7 +1510,7 @@ const PepCore = (function () {
     const need = x.doseMcg > 0 && v && v.status !== 'finished' ? C.deductions({ comps: v.comps }, p.doseBy, x.doseMcg) : null;
     const over = need && x.status === 'pending' && need.some(function (d, i) { return v.remaining[i] - d < -1e-9; });
     h += '<div class="dose-meta">' + (v ? '<span>Vial: ' + esc(v.name) + ' · <b>' + esc(remainingText(v)) + '</b> left</span>' + expiryPill(v) : '<span>No reconstituted vial linked (nothing will be deducted)</span>') +
-      (p.useNeedle !== false ? '<span>' + syr.label + ' stock: <b>' + state.needles.filter(function (n) { return n.type === p.syringeId; }).reduce(function (a, n) { return a + n.count; }, 0) + '</b></span>' : '') + '</div>';
+      '</div>' + (p.useNeedle !== false ? doseSyringeHTML(x, syr) : '');
     if (over) h += callout('warn', '', '<p>This vial has less left than this dose needs. Check the remaining amount in Inventory.</p>');
     if (x.log && x.log.note) h += '<p class="small">Note: ' + esc(x.log.note) + '</p>';
     const d = 'data-key="' + esc(x.key) + '"';
@@ -1312,6 +1518,22 @@ const PepCore = (function () {
       ? '<button class="btn primary" data-action="log-taken" ' + d + '>✓ Taken</button><button class="btn" data-action="log-skip" ' + d + '>Skip</button><button class="btn" data-action="log-edit" ' + d + '>Edit…</button>'
       : '<button class="btn" data-action="log-edit" ' + d + '>Edit…</button><button class="btn" data-action="log-undo" ' + d + '>Undo</button>') + '</div></div>';
     return h;
+  }
+  /** Which injection syringe type this dose uses / used. With several injection types the user can pick one (remembered per protocol). */
+  function doseSyringeHTML(x, syr) {
+    const p = x.protocol, types = C.injectionTypes(state);
+    if (x.status === 'taken') {
+      const u = x.log && x.log.needleId ? C.syringeTypeById(state, x.log.needleId) : null;
+      return '<div class="dose-meta"><span>Syringe: ' + (u ? '<b>' + esc(C.syringeLabel(u)) + '</b> (1 deducted, ' + u.count + ' left)' : 'none deducted') + '</span></div>';
+    }
+    if (x.status === 'skipped') return '';
+    if (!types.length) return '<div class="dose-meta"><span>No injection syringes tracked (add them in Inventory to count them down)</span></div>';
+    const t = C.defaultInjFor(state, p);
+    const warn = t && !C.injCompatible(t, p.syringeId) ? '<span class="pill warn">Units shown are for ' + esc(syr.label) + '</span>' : '';
+    if (types.length === 1) return '<div class="dose-meta"><span>Syringe: <b>' + esc(C.syringeLabel(types[0])) + '</b> · ' + types[0].count + ' in stock</span>' + (t ? warn : '<span class="pill warn">Doesn’t match ' + esc(syr.label) + '; pick it in Edit…</span>') + '</div>';
+    return '<div class="dose-meta inj-pick"><label class="small">Syringe <select data-inj-pick data-pid="' + esc(p.id) + '" aria-label="Injection syringe for ' + esc(p.name) + '">' +
+      (t ? '' : '<option value="" selected>Choose…</option>') +
+      types.map(function (u) { return '<option value="' + esc(u.id) + '"' + (t && t.id === u.id ? ' selected' : '') + '>' + esc(C.syringeLabel(u) + ' (' + u.count + ' in stock)') + '</option>'; }).join('') + '</select></label>' + warn + '</div>';
   }
   function renderToday() {
     const date = ui.date, isToday = date === today();
@@ -1342,11 +1564,11 @@ const PepCore = (function () {
     'log-taken': function (d) {
       const x = findDose(d.key); if (!x) return;
       if (!(x.doseMcg > 0)) { toast('Set a dose for this week in the protocol first.'); return; }
-      const before = state.needles.filter(function (n) { return n.type === x.protocol.syringeId; }).reduce(function (a, n) { return a + n.count; }, 0);
+      const want = C.defaultInjFor(state, x.protocol);
       const log = C.setLog(state, { protocolId: x.protocol.id, date: x.date, slot: x.slot, status: 'taken' });
       const notes = [];
-      if (!log.vialId) notes.push('no vial deducted'); 
-      if (x.protocol.useNeedle !== false && !log.needleId) notes.push(before < 1 ? 'out of ' + syringeById(x.protocol.syringeId).label + ' stock' : 'no syringe deducted');
+      if (!log.vialId) notes.push('no vial deducted');
+      if (x.protocol.useNeedle !== false && !log.needleId) notes.push(want ? 'out of ' + C.syringeLabel(want) + ' stock' : C.injectionTypes(state).length ? 'no matching syringe type; pick one with Edit…' : 'no syringe deducted');
       afterLog('Logged as taken' + (notes.length ? ' (' + notes.join(', ') + ')' : ''));
     },
     'log-skip': function (d) { const x = findDose(d.key); if (!x) return; C.setLog(state, { protocolId: x.protocol.id, date: x.date, slot: x.slot, status: 'skipped' }); afterLog('Logged as skipped'); },
@@ -1357,14 +1579,15 @@ const PepCore = (function () {
     const x = findDose(key); if (!x) return;
     const p = x.protocol;
     const vialOpts = [{ v: '', l: 'No vial (don’t deduct)' }].concat(state.vials.filter(function (v) { return v.status === 'active' || (x.log && x.log.vialId === v.id); }).map(function (v) { return { v: v.id, l: v.name + ' · ' + remainingText(v) + ' left' }; }));
-    const needleOpts = [{ v: '', l: 'Automatic (matching syringe type)' }, { v: 'none', l: 'Don’t deduct a syringe' }].concat(state.needles.map(function (n) { return { v: n.id, l: C.needleLabel(n) + ' (' + n.count + ' in stock)' }; }));
+    const dflt = C.defaultInjFor(state, p);
+    const needleOpts = [{ v: '', l: dflt ? 'Default: ' + C.syringeLabel(dflt) : 'Automatic (no matching type)' }, { v: 'none', l: 'Don’t deduct a syringe' }].concat(C.injectionTypes(state).map(function (n) { return { v: n.id, l: C.syringeLabel(n) + ' (' + n.count + ' in stock)' + (C.injCompatible(n, p.syringeId) ? '' : ' · different scale/size') }; }));
     const curVial = x.log && x.log.status === 'taken' ? (x.log.vialId || '') : (x.mix.vial ? x.mix.vial.id : '');
     const fields = [
       { type: 'note', html: '<b>' + esc(p.name) + '</b> · ' + esc(fmtDate(x.date, { year: true })) + ' · ' + esc(x.label) },
       { type: 'select', name: 'status', label: 'Status', value: x.log ? x.log.status : 'taken', options: [{ v: 'taken', l: 'Taken' }, { v: 'skipped', l: 'Skipped' }] },
       { row: [{ type: 'number', name: 'dose', label: 'Dose actually taken (mcg' + (x.mix.comps.length > 1 ? ' of ' + x.mix.comps[Math.max(0, C.basisIndex(x.mix.comps, p.doseBy))].name : '') + ')', value: x.doseMcg > 0 ? x.doseMcg : '' }, { type: 'time', name: 'time', label: 'Time', value: x.time }] },
       { type: 'select', name: 'vial', label: 'Deduct from vial', value: curVial, options: vialOpts },
-      { type: 'select', name: 'needle', label: 'Syringe used', value: x.log && !x.log.needleId && x.log.status === 'taken' ? 'none' : (x.log && x.log.needleId ? x.log.needleId : ''), options: needleOpts },
+      { type: 'select', name: 'needle', label: 'Injection syringe used', value: x.log && !x.log.needleId && x.log.status === 'taken' ? 'none' : (x.log && x.log.needleId ? x.log.needleId : ''), options: needleOpts },
       { type: 'textarea', name: 'note', label: 'Note', value: x.log ? x.log.note : '', placeholder: 'Optional' },
     ];
     openForm({
@@ -1731,8 +1954,10 @@ const PepCore = (function () {
       h += '<p class="small" style="margin:8px 0 0">' + vialProjHTML(v) + (pr && pr.hasSchedule && Number.isFinite(pr.dosesAtNextDose) ? ' At the next scheduled dose size (' + fmt(pr.nextDoseMcg, 3) + ' mcg) there are ' + pr.dosesAtNextDose + ' full doses left.' : '') + '</p>';
       if (users.length) h += '<p class="small muted" style="margin:2px 0 0">Used by: ' + esc(users.map(function (p) { return p.name; }).join(', ')) + '</p>';
     }
+    if (v.mix && (v.mix.syringeId || v.mix.stockId)) { const t = C.syringeTypeById(state, v.mix.syringeId); h += '<p class="small muted" style="margin:2px 0 0">Mixing syringe: ' + (v.mix.syringeId ? esc(t ? C.syringeLabel(t) : 'deleted type') : 'none deducted') + '</p>'; }
     if (v.note) h += '<p class="small">' + esc(v.note) + '</p>';
-    h += '<div class="item-actions"><button class="btn sm" data-action="vial-edit" data-id="' + v.id + '">Edit / adjust</button><button class="btn sm" data-action="vial-finish" data-id="' + v.id + '">' + (v.status === 'finished' ? 'Reopen' : 'Mark finished') + '</button><button class="btn sm danger" data-action="vial-del" data-id="' + v.id + '">Delete</button></div></div>';
+    const canUndo = v.mix && v.mix.stockId && !C.vialLogCount(state, v.id);
+    h += '<div class="item-actions">' + (canUndo ? '<button class="btn sm" data-action="vial-unmix" data-id="' + v.id + '" title="Put the unopened vial, BAC water and mixing syringe back">Undo mixing</button>' : '') + '<button class="btn sm" data-action="vial-edit" data-id="' + v.id + '">Edit / adjust</button><button class="btn sm" data-action="vial-finish" data-id="' + v.id + '">' + (v.status === 'finished' ? 'Reopen' : 'Mark finished') + '</button><button class="btn sm danger" data-action="vial-del" data-id="' + v.id + '">Delete</button></div></div>';
     return h;
   }
   function stockCardHTML(s) {
@@ -1755,12 +1980,38 @@ const PepCore = (function () {
   }
   function countCardHTML(kind, n) {
     const low = n.reorderAt !== null && n.count <= n.reorderAt;
-    const title = kind === 'needle' ? C.needleLabel(n) : (n.label || 'Alcohol swabs');
+    const title = n.label || 'Alcohol swabs';
     let proj = '';
-    if (kind === 'needle') { const pr = C.projectNeedleType(state, n.type, today()); if (pr.hasSchedule) proj = pr.runsOutOn ? 'All ' + syringeById(n.type).label + ' stock is projected to run out on <b>' + esc(fmtDate(pr.runsOutOn, { year: true })) + '</b> (' + relDays(pr.runsOutOn) + ').' : 'Covers all scheduled doses.'; }
-    else { const pr = C.projectSwabs(state, today()); if (pr.hasSchedule) proj = pr.runsOutOn ? 'Projected to run out on <b>' + esc(fmtDate(pr.runsOutOn, { year: true })) + '</b>.' : 'Covers all scheduled doses.'; }
+    const pr = C.projectSwabs(state, today()); if (pr.hasSchedule) proj = pr.runsOutOn ? 'Projected to run out on <b>' + esc(fmtDate(pr.runsOutOn, { year: true })) + '</b>.' : 'Covers all scheduled doses.';
     return '<div class="item"><div class="item-head"><div><div class="item-title">' + esc(title) + '</div><div class="small muted">' + (n.reorderAt !== null ? 'Reorder at ' + n.reorderAt : 'No reorder level set') + '</div></div><div><span class="dose-big" style="color:' + (low ? 'var(--danger)' : 'var(--text)') + '">' + n.count + '</span> ' + (low ? '<span class="pill bad">Reorder</span>' : '') + '</div></div>' + (proj ? '<p class="small" style="margin:6px 0 0">' + proj + '</p>' : '') +
       '<div class="item-actions"><button class="btn sm" data-action="adj" data-kind="' + kind + '" data-id="' + n.id + '" data-d="-1">−1</button><button class="btn sm" data-action="adj" data-kind="' + kind + '" data-id="' + n.id + '" data-d="1">+1</button><button class="btn sm" data-action="adj" data-kind="' + kind + '" data-id="' + n.id + '" data-d="10">+10</button><button class="btn sm" data-action="' + kind + '-edit" data-id="' + n.id + '">Edit</button><button class="btn sm danger" data-action="' + kind + '-del" data-id="' + n.id + '">Delete</button></div></div>';
+  }
+  function syringeCardHTML(n, pendAll) {
+    const low = n.reorderAt !== null && n.count <= n.reorderAt;
+    const recon = n.purpose === 'recon';
+    const pr = C.projectSyringe(state, n.id, today(), pendAll);
+    let proj = '';
+    if (pr.hasSchedule) proj = pr.runsOutOn ? 'Projected to run out on <b>' + esc(fmtDate(pr.runsOutOn, { year: true })) + '</b> (' + relDays(pr.runsOutOn) + ')' + (recon ? ', when the next vial needs mixing.' : '.') : 'Covers all ' + pr.covered + ' upcoming ' + (recon ? 'vial mixes' : 'scheduled doses') + '.';
+    else if (recon) { const d = C.defaultRecon(state); proj = d && d.id === n.id ? '<span class="muted">One is deducted each time you use Reconstitute… (no mixes projected from your schedule yet).</span>' : '<span class="muted">Choose it when you use Reconstitute… to count it down.</span>'; }
+    else if (!state.protocols.length) proj = '<span class="muted">One is deducted each time you log a dose.</span>';
+    const calc = C.calcIdFor(n);
+    const tags = '<span class="pill ' + (recon ? 'warn' : 'info') + '">' + (recon ? 'Reconstitution (mixing)' : 'Injection (insulin)') + '</span>' + (calc ? '<span class="pill">Calculator: ' + esc(syringeById(calc).label) + '</span>' : '');
+    const pk = n.packSize ? Math.round(n.count / n.packSize * 10) / 10 : 0;
+    const packs = n.packSize ? ' · pack of ' + n.packSize + (n.count ? ' (≈ ' + fmt(pk, 1) + (pk === 1 ? ' pack' : ' packs') + ' on hand)' : '') : '';
+    return '<div class="item syr-item" data-syr="' + esc(n.id) + '"><div class="item-head"><div><div class="item-title">' + esc(C.syringeLabel(n)) + '</div><div class="small muted">' + esc(C.syringeSpec(n)) + esc(packs) + '</div></div><div style="text-align:right"><span class="dose-big" style="color:' + (low ? 'var(--danger)' : 'var(--text)') + '">' + n.count + '</span> <span class="muted small">in stock</span>' + (low ? ' <span class="pill bad">Reorder</span>' : '') + '</div></div>' +
+      '<div class="kv"><span>' + tags + '</span><span>' + (n.reorderAt !== null ? 'Reorder at ' + n.reorderAt : 'No reorder level set') + '</span></div>' +
+      (proj ? '<p class="small" style="margin:6px 0 0">' + proj + '</p>' : '') + (n.note ? '<p class="small muted" style="margin:4px 0 0">' + esc(n.note) + '</p>' : '') +
+      '<div class="item-actions"><button class="btn sm" data-action="adj" data-kind="syringe" data-id="' + n.id + '" data-d="-1">−1</button><button class="btn sm" data-action="adj" data-kind="syringe" data-id="' + n.id + '" data-d="1">+1</button>' +
+      '<button class="btn sm" data-action="adj" data-kind="syringe" data-id="' + n.id + '" data-d="' + (n.packSize || 10) + '">' + (n.packSize ? '+ Pack (' + n.packSize + ')' : '+10') + '</button>' +
+      '<button class="btn sm" data-action="syringe-edit" data-id="' + n.id + '">Edit</button><button class="btn sm danger" data-action="syringe-del" data-id="' + n.id + '">Delete</button></div></div>';
+  }
+  function syringesSectionHTML(sec) {
+    const inj = C.injectionTypes(state), rec = C.reconTypes(state);
+    const pendAll = state.syringes.length ? C.pendingDoses(state, today()) : [];
+    let h = '<div id="inv-syringes">' + sec('Syringes', 'syringe-new', '+ Add syringe type');
+    h += '<h3 class="sub-title">Injection (insulin) syringes</h3>' + (inj.length ? inj.map(function (n) { return syringeCardHTML(n, pendAll); }).join('') : '<div class="card empty">No injection syringes tracked yet. Add a type (e.g. U-100 · 1 mL) and logging a dose deducts one.</div>');
+    h += '<h3 class="sub-title">Reconstitution (mixing) syringes</h3>' + (rec.length ? rec.map(function (n) { return syringeCardHTML(n, pendAll); }).join('') : '<div class="card empty">No mixing syringes tracked. Add a type and Reconstitute… deducts one per vial you mix.</div>');
+    return h + '</div>';
   }
   function renderInventory() {
     const active = state.vials.filter(function (v) { return v.status === 'active'; });
@@ -1771,7 +2022,7 @@ const PepCore = (function () {
     if (done.length) h += '<details class="card"><summary>Finished vials (' + done.length + ')</summary><div style="margin-top:10px">' + done.map(vialCardHTML).join('') + '</div></details>';
     h += sec('Unopened vials', 'stock-new', '+ Add peptide stock') + (state.stock.length ? state.stock.map(stockCardHTML).join('') : '<div class="card empty">No unopened peptides tracked yet.</div>');
     h += sec('BAC water', 'bac-new', '+ Add BAC water') + (state.bac.length ? state.bac.map(bacCardHTML).join('') : '<div class="card empty">No BAC water tracked yet.</div>');
-    h += sec('Needles / syringes', 'needle-new', '+ Add syringes') + (state.needles.length ? state.needles.map(function (n) { return countCardHTML('needle', n); }).join('') : '<div class="card empty">No syringes tracked yet. Logging a dose deducts one from the matching type.</div>');
+    h += syringesSectionHTML(sec);
     h += sec('Alcohol swabs (optional)', 'swab-new', '+ Add swabs') + (state.swabs.length ? state.swabs.map(function (n) { return countCardHTML('swab', n); }).join('') : '<div class="card empty">Optional. Turn on “deduct a swab per dose” in Settings to track these automatically.</div>');
     h += '<p class="footer">Reconstituted-vial expiry dates are reminders you set yourself, not medical guidance. ' + esc(DISCLAIMER) + '</p>';
     $('#view').innerHTML = h;
@@ -1830,16 +2081,27 @@ const PepCore = (function () {
       fields: [{ type: 'text', name: 'name', label: 'Name (optional)', value: v0 ? v0.name : '' }].concat(compFields(comps, true)).concat([
         { row: [{ type: 'number', name: 'bac', label: 'BAC water added (mL)', value: v0 ? v0.bacMl : '' }, { type: 'date', name: 'mixed', label: 'Date mixed', value: v0 && v0.mixedOn ? v0.mixedOn : today() }] },
         { type: 'date', name: 'expiry', label: 'Expiry / discard-by date (optional)', value: v0 ? (v0.expiry || '') : C.addDays(today(), state.settings.expiryDays), hint: 'Your own reminder. Vials are often given ~' + state.settings.expiryDays + ' days after mixing, but this varies; follow your own source. You can change the default in Settings.' },
-        { type: 'text', name: 'location', label: 'Location (e.g. fridge)', value: v0 ? v0.location : 'Fridge' }, { type: 'textarea', name: 'note', label: 'Notes', value: v0 ? v0.note : '' }]).concat(v0 ? [{ type: 'select', name: 'status', label: 'Status', value: v0.status, options: [{ v: 'active', l: 'Active' }, { v: 'finished', l: 'Finished' }] }] : []),
+        { type: 'text', name: 'location', label: 'Location (e.g. fridge)', value: v0 ? v0.location : 'Fridge' },
+        { type: 'select', name: 'reconSyr', label: 'Mixing syringe used', value: v0 && v0.mix && v0.mix.syringeId ? v0.mix.syringeId : '', options: reconSyrOpts(v0 && v0.mix ? v0.mix.syringeId : null),
+          hint: v0 ? 'Changing this puts the old syringe back in stock and deducts the new one.' : 'Optional: deduct one mixing syringe for this vial.' },
+        { type: 'textarea', name: 'note', label: 'Notes', value: v0 ? v0.note : '' }]).concat(v0 ? [{ type: 'select', name: 'status', label: 'Status', value: v0.status, options: [{ v: 'active', l: 'Active' }, { v: 'finished', l: 'Finished' }] }] : []),
       onSubmit: function (v) {
         const pc = parseComps(v, true); if (pc.err) return pc.err;
         if (!(v.bac > 0)) return 'Enter the BAC water volume added (mL).';
         if (!C.isYmd(v.mixed)) return 'Choose the date mixed.';
         const o = { name: v.name || C.mixTitle(pc.comps), comps: pc.comps, remaining: pc.remaining, bacMl: v.bac, mixedOn: v.mixed, expiry: C.isYmd(v.expiry) ? v.expiry : null, location: v.location, note: v.note };
-        if (v0) { Object.assign(v0, o, { status: v.status }); } else state.vials.push(Object.assign({ id: C.uid(), productId: null, status: 'active' }, o));
-        afterInv('Saved');
+        let vid;
+        if (v0) { Object.assign(v0, o, { status: v.status }); vid = v0.id; } else { vid = C.uid(); state.vials.push(Object.assign({ id: vid, productId: null, status: 'active' }, o)); }
+        const cur = v0 && v0.mix ? v0.mix.syringeId : null, want = v.reconSyr || null;
+        let note = '';
+        if (cur !== want && (want || cur)) { const ok = C.setVialReconSyringe(state, vid, want); if (want && !ok) note = ' (out of that syringe stock, none deducted)'; }
+        afterInv('Saved' + note);
       },
     });
+  }
+  function reconSyrOpts(includeId) {
+    return [{ v: '', l: 'None (don’t deduct a syringe)' }].concat(C.reconTypes(state).map(function (t) { return { v: t.id, l: C.syringeLabel(t) + ' (' + t.count + ' in stock)' }; }))
+      .concat(includeId && !C.reconTypes(state).some(function (t) { return t.id === includeId; }) ? [{ v: includeId, l: 'Deleted syringe type' }] : []);
   }
   function openReconstitute(id) {
     const s = state.stock.find(function (x) { return x.id === id; }); if (!s) return;
@@ -1851,15 +2113,17 @@ const PepCore = (function () {
       fields: [
         { type: 'number', name: 'bac', label: 'BAC water to add (mL)', value: linkable.length && linkable[0].bacMl ? linkable[0].bacMl : '' },
         { type: 'select', name: 'bacId', label: 'Take it from', value: state.bac.length ? state.bac[0].id : '', options: bacOpts },
+        { type: 'select', name: 'reconSyr', label: 'Mixing syringe used', value: C.defaultRecon(state) ? C.defaultRecon(state).id : '', options: reconSyrOpts(null),
+          hint: C.reconTypes(state).length ? 'One is deducted from the type you pick (defaults to the last one you used).' : 'Add a reconstitution syringe type in Inventory to count these down.' },
         { row: [{ type: 'date', name: 'mixed', label: 'Date mixed', value: today() }, { type: 'date', name: 'expiry', label: 'Expiry / discard-by (optional)', value: C.addDays(today(), state.settings.expiryDays) }] },
         { type: 'text', name: 'location', label: 'Location', value: s.location || 'Fridge' },
       ].concat(linkable.length ? [{ type: 'checkbox', name: 'link', label: 'Link to protocol' + (linkable.length > 1 ? 's' : '') + ': ' + linkable.map(function (p) { return p.name; }).join(', '), value: true }] : []),
       onSubmit: function (v) {
         if (!C.isYmd(v.mixed)) return 'Choose the date mixed.';
         try {
-          const r = C.reconstitute(state, { stockId: s.id, bacMl: v.bac, bacId: v.bacId, mixedOn: v.mixed, expiry: C.isYmd(v.expiry) ? v.expiry : null, location: v.location, linkProtocols: !!v.link });
+          const r = C.reconstitute(state, { stockId: s.id, bacMl: v.bac, bacId: v.bacId, reconSyringeId: v.reconSyr || null, mixedOn: v.mixed, expiry: C.isYmd(v.expiry) ? v.expiry : null, location: v.location, linkProtocols: !!v.link });
           const conc = r.vial.comps.map(function (c) { return fmt(c.mg / r.vial.bacMl, 3) + ' mg/mL' + (r.vial.comps.length > 1 ? ' ' + c.name : ''); }).join(', ');
-          afterInv('Reconstituted: ' + conc + (r.linked ? ' · linked to ' + r.linked + ' protocol' + (r.linked > 1 ? 's' : '') : ''));
+          afterInv('Reconstituted: ' + conc + (r.linked ? ' · linked to ' + r.linked + ' protocol' + (r.linked > 1 ? 's' : '') : '') + (r.syringe ? (r.syringeDeducted ? ' · 1 mixing syringe used' : ' · out of ' + C.syringeLabel(r.syringe) + ' stock, none deducted') : ''));
         } catch (e) { return e.message; }
       },
     });
@@ -1879,20 +2143,33 @@ const PepCore = (function () {
       },
     });
   }
-  function openNeedleForm(id) {
-    const n = id ? state.needles.find(function (x) { return x.id === id; }) : null;
+  function openSyringeForm(id, purpose) {
+    const n = id ? C.syringeTypeById(state, id) : null;
+    const pur = n ? n.purpose : purpose || 'injection';
+    const fields = [
+      { type: 'select', name: 'purpose', label: 'Purpose', value: pur, options: C.SYRINGE_PURPOSES.map(function (x) { return { v: x.id, l: x.label }; }) },
+      { type: 'text', name: 'name', label: 'Name (optional, e.g. brand)', value: n ? n.name : '', placeholder: 'Blank = built from the details below' },
+      { row: [{ type: 'number', name: 'capMl', label: 'Capacity (mL)', value: n ? n.capMl : (pur === 'recon' ? 3 : 1) }, { type: 'select', name: 'scale', label: 'Units scale (injection)', value: n && n.scale ? n.scale : 'u100', options: [{ v: 'u100', l: 'U-100' }, { v: 'u40', l: 'U-40' }] }] },
+      { row: [{ type: 'number', name: 'gauge', label: 'Needle gauge (G)', value: n && n.gauge ? n.gauge : '' }, { type: 'text', name: 'needleLen', label: 'Needle length', value: n ? n.length : '', placeholder: 'e.g. 8 mm or 1" (25 mm)' }] },
+      { row: [{ type: 'number', name: 'packSize', label: 'Pack size', value: n && n.packSize ? n.packSize : '' }, { type: 'number', name: 'count', label: 'Quantity on hand', value: n ? n.count : '' }, { type: 'number', name: 'reorderAt', label: 'Reorder at', value: n && n.reorderAt !== null ? n.reorderAt : '' }] },
+      { type: 'text', name: 'note', label: 'Note (optional)', value: n ? n.note : '' },
+    ];
     openForm({
-      title: n ? 'Edit syringes' : 'Add syringes', submitLabel: n ? 'Save' : 'Add',
-      fields: [{ type: 'select', name: 'type', label: 'Type', value: n ? n.type : C.DEFAULT_SYRINGE_ID, options: C.SYRINGES.map(function (s) { return { v: s.id, l: s.label }; }) },
-        { type: 'text', name: 'label', label: 'Note (optional, e.g. gauge / needle length)', value: n ? n.label : '' },
-        { row: [{ type: 'number', name: 'count', label: 'In stock', value: n ? n.count : '' }, { type: 'number', name: 'reorderAt', label: 'Reorder at', value: n && n.reorderAt !== null ? n.reorderAt : '' }] }],
+      title: n ? 'Edit syringe type' : 'Add a syringe type', submitLabel: n ? 'Save' : 'Add', fields: fields,
+      intro: '<div class="callout small">Injection syringes are counted down when you log a dose; reconstitution (mixing) syringes when you use Reconstitute… on an unopened vial. Units scale only applies to injection syringes; U-100 / U-40 with 0.3, 0.5 or 1 mL also links the type to the calculator’s syringe picker.</div>',
       onSubmit: function (v) {
-        if (!(v.count >= 0)) return 'Enter how many you have.';
-        const o = { type: v.type, label: v.label, count: Math.floor(v.count), reorderAt: optNum(v.reorderAt) };
-        if (n) Object.assign(n, o); else state.needles.push(Object.assign({ id: C.uid() }, o));
+        if (!(v.capMl > 0)) return 'Enter the syringe capacity in mL (above 0).';
+        if (!(v.count >= 0)) return 'Enter how many you have (0 or more).';
+        if (v.gauge !== null && !(v.gauge > 0)) return 'Gauge must be a number above 0, or blank.';
+        const purpose = v.purpose === 'recon' ? 'recon' : 'injection';
+        const o = { name: v.name, purpose: purpose, capMl: v.capMl, gauge: v.gauge > 0 ? v.gauge : null, length: v.needleLen, scale: purpose === 'injection' ? (v.scale === 'u40' ? 'u40' : 'u100') : null,
+          packSize: v.packSize > 0 ? Math.floor(v.packSize) : null, count: Math.floor(v.count), reorderAt: optNum(v.reorderAt), note: v.note };
+        if (n) Object.assign(n, o); else state.syringes.push(Object.assign({ id: C.uid() }, o));
         afterInv('Saved');
       },
     });
+    const sync = function () { const f = $('#dlg form'); if (!f) return; const inj = f.elements.purpose.value === 'injection'; f.elements.scale.disabled = !inj; f.elements.scale.closest('label').style.opacity = inj ? '' : '0.5'; };
+    sync(); dlgCtl.change = function (e) { if (e.target.name === 'purpose') sync(); };
   }
   function openSwabForm(id) {
     const n = id ? state.swabs.find(function (x) { return x.id === id; }) : null;
@@ -1910,6 +2187,11 @@ const PepCore = (function () {
   }
   const inventoryActions = {
     'vial-new': function () { openVialForm(null); }, 'vial-edit': function (d) { openVialForm(d.id); },
+    'vial-unmix': function (d) {
+      const v = state.vials.find(function (x) { return x.id === d.id; }); if (!v) return;
+      if (!confirm('Undo mixing “' + v.name + '”? The unopened vial, BAC water and mixing syringe go back into stock and this reconstituted vial is removed.')) return;
+      try { const r = C.undoReconstitute(state, v.id); afterInv('Mixing undone: stock restored' + (r.syringe ? ' (incl. 1 mixing syringe)' : '')); } catch (e) { alert(e.message); }
+    },
     'vial-finish': function (d) { const v = state.vials.find(function (x) { return x.id === d.id; }); if (v) { v.status = v.status === 'finished' ? 'active' : 'finished'; afterInv(); } },
     'vial-del': function (d) {
       const v = state.vials.find(function (x) { return x.id === d.id; }); if (!v) return;
@@ -1927,12 +2209,20 @@ const PepCore = (function () {
     'bac-new': function () { openBacForm(null); }, 'bac-edit': function (d) { openBacForm(d.id); },
     'bac-addbottle': function (d) { const b = state.bac.find(function (x) { return x.id === d.id; }); if (b) { b.bottles += 1; b.remainingMl += b.mlEach; afterInv('Added one ' + fmt(b.mlEach, 1) + ' mL bottle'); } },
     'bac-del': function (d) { if (confirm('Delete this BAC water entry?')) { state.bac = state.bac.filter(function (x) { return x.id !== d.id; }); afterInv(); } },
-    'needle-new': function () { openNeedleForm(null); }, 'needle-edit': function (d) { openNeedleForm(d.id); },
-    'needle-del': function (d) { if (confirm('Delete this syringe entry?')) { state.needles = state.needles.filter(function (x) { return x.id !== d.id; }); afterInv(); } },
+    'syringe-new': function () { openSyringeForm(null); }, 'syringe-edit': function (d) { openSyringeForm(d.id); },
+    'syringe-del': function (d) {
+      const t = C.syringeTypeById(state, d.id); if (!t) return;
+      if (!confirm('Delete syringe type “' + C.syringeLabel(t) + '”? Logged doses keep their history but undoing them will not add stock back to a deleted type.')) return;
+      state.syringes = state.syringes.filter(function (x) { return x.id !== d.id; });
+      Object.keys(state.meta.lastInjBy || {}).forEach(function (k) { if (state.meta.lastInjBy[k] === d.id) delete state.meta.lastInjBy[k]; });
+      if (state.meta.lastInj === d.id) state.meta.lastInj = null; if (state.meta.lastRecon === d.id) state.meta.lastRecon = null;
+      state.protocols.forEach(function (p) { if (p.needleId === d.id) p.needleId = null; });
+      afterInv();
+    },
     'swab-new': function () { openSwabForm(null); }, 'swab-edit': function (d) { openSwabForm(d.id); },
     'swab-del': function (d) { if (confirm('Delete this swab entry?')) { state.swabs = state.swabs.filter(function (x) { return x.id !== d.id; }); afterInv(); } },
     'adj': function (d) {
-      const list = d.kind === 'stock' ? state.stock : d.kind === 'needle' ? state.needles : state.swabs;
+      const list = d.kind === 'stock' ? state.stock : d.kind === 'syringe' ? state.syringes : state.swabs;
       const it = list.find(function (x) { return x.id === d.id; });
       if (it) { it.count = Math.max(0, it.count + parseInt(d.d, 10)); afterInv(); }
     },
@@ -2147,8 +2437,9 @@ const PepCore = (function () {
     const s = C.defaultState();
     const t = today(), start = C.addDays(t, -15);
     s.bac.push({ id: 'bac1', label: 'BAC water 30 mL (demo)', mlEach: 30, bottles: 2, remainingMl: 56, reorderAt: 20 });
-    s.needles.push({ id: 'nd1', type: 'u100-1', label: '31G (demo)', count: 40, reorderAt: 20 });
-    s.needles.push({ id: 'nd2', type: 'u100-0.3', label: '', count: 60, reorderAt: 15 });
+    s.syringes.unshift({ id: 'nd1', name: 'U-100 · 1 mL · 31G (demo)', purpose: 'injection', capMl: 1, gauge: 31, length: '8 mm', scale: 'u100', packSize: 100, count: 40, reorderAt: 20, note: '' },
+      { id: 'nd2', name: 'U-100 · 0.3 mL (demo)', purpose: 'injection', capMl: 0.3, gauge: 31, length: '6 mm', scale: 'u100', packSize: 100, count: 60, reorderAt: 15, note: '' });
+    s.syringes.forEach(function (x) { if (x.id === C.DEFAULT_RECON_ID) { x.count = 24; x.reorderAt = 5; } });
     s.swabs.push({ id: 'sw1', label: '', count: 100, reorderAt: 30 });
     s.stock.push({ id: 'st1', name: 'BPC-157 / TB-500', comps: [{ name: 'BPC-157', mg: 10 }, { name: 'TB-500', mg: 10 }], count: 1, location: 'Freezer', reorderAt: 1, note: '' });
     s.stock.push({ id: 'st2', name: 'GLOW', comps: [{ name: 'GHK-Cu', mg: 50 }, { name: 'BPC-157', mg: 10 }, { name: 'TB-500', mg: 10 }], count: 2, location: 'Fridge', reorderAt: 1, note: '' });
@@ -2174,7 +2465,7 @@ const PepCore = (function () {
     return s;
   }
   function loadSample() {
-    const hasData = state.protocols.length || state.vials.length || state.stock.length || state.needles.length || state.bac.length;
+    const hasData = state.protocols.length || state.vials.length || state.stock.length || state.syringes.some(function (x) { return x.count > 0; }) || state.bac.length;
     if (hasData && !confirm('Loading demo data will REPLACE your current data. Export a backup first if you want to keep it. Continue?')) return;
     const keep = state.settings;
     state = makeSample(); state.settings = Object.assign({}, state.settings, keep);
@@ -2222,6 +2513,11 @@ const PepCore = (function () {
   document.addEventListener('change', function (e) {
     if (e.target.closest('#dlg')) return;
     if (e.target.hasAttribute('data-date-input')) { if (C.isYmd(e.target.value)) { ui.date = e.target.value; render(); } return; }
+    if (e.target.hasAttribute('data-inj-pick')) {
+      const p = state.protocols.find(function (x) { return x.id === e.target.dataset.pid; });
+      if (p && C.syringeTypeById(state, e.target.value)) { C.rememberInj(state, p, e.target.value); save(); render(); toast('Syringe for ' + p.name + ': ' + C.syringeLabel(C.syringeTypeById(state, e.target.value))); }
+      return;
+    }
     onCalcChange(e);
   });
   $('#tabs').addEventListener('click', function (e) { const b = e.target.closest('[data-tab]'); if (b) setTab(b.dataset.tab); });

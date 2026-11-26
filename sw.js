@@ -5,7 +5,7 @@
  * User data lives in localStorage and is never touched by the service worker.
  * Notifications (opt-in, shown by the app via registration.showNotification) are handled by the notificationclick and periodicsync listeners below.
  * The 'peptide-notify-state' cache is separate from the app-shell cache and holds only upcoming reminder text (no dose amounts). */
-const CACHE_VERSION = 'v2';
+const CACHE_VERSION = 'v3';
 const CACHE_NAME = 'peptide-calc-' + CACHE_VERSION;
 const SHELL = ['./', './index.html', './manifest.webmanifest', './icon-192.png', './icon-512.png', './apple-touch-icon.png'];
 
