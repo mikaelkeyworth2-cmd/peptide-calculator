@@ -196,6 +196,21 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 .formerr{color:var(--danger);font-weight:600;font-size:.92rem}
 .stepbox{border:1px solid var(--border);border-radius:10px;padding:10px;background:var(--subtle)}
 .days{display:flex;gap:6px;flex-wrap:wrap}
+.timing{border-top:1px dashed var(--border);margin-top:8px;padding-top:6px}
+.tgrid{display:grid;grid-template-columns:62px repeat(var(--n,1),minmax(0,1fr));gap:5px;align-items:center;margin-bottom:5px}
+.tgrid input[type=time]{min-height:36px;padding:4px 4px;font-size:.86rem;min-width:0}
+.shrow{display:grid;grid-template-columns:minmax(0,1fr) 76px auto;gap:6px;align-items:center}
+.shrow.two{grid-template-columns:minmax(0,1fr) auto}
+.tgrid .small{font-size:.8rem;line-height:1.15;overflow-wrap:anywhere}
+.shiftbar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin:-4px 0 12px}
+.shiftbar label{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--accent);border-radius:999px;padding:3px 4px 3px 12px;background:var(--info-bg);font-weight:600;font-size:.95rem}
+.shiftbar select{width:auto;min-height:34px;border:0;background:transparent;font-weight:700;padding:4px 6px;color:var(--text)}
+.trule{margin-left:4px}
+.cal button .sh{font-size:.68rem;font-weight:700;color:var(--info);background:var(--info-bg);border-radius:4px;padding:0 4px}
+.shgrid{display:grid;grid-template-columns:repeat(7,1fr);gap:4px}
+.shgrid div{border:1px solid var(--border);border-radius:8px;padding:4px;font-size:.72rem;text-align:center;background:var(--surface);min-height:44px}
+.shgrid div b{display:block;font-size:.78rem}
+.shgrid div.t{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
 #toast{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(84px + env(safe-area-inset-bottom));background:var(--text);color:var(--bg);padding:10px 16px;border-radius:10px;z-index:100;max-width:92vw;font-size:.92rem;opacity:0;pointer-events:none;transition:opacity .2s}
 #toast.show{opacity:1}
 @media (min-width:760px){#toast{bottom:24px}}
@@ -229,6 +244,8 @@ const PepCore = (function () {
   const SCHEMA_VERSION = 3; // v2: titration steps may override frequency / dose times and carry per-slot doses.
   // v3: `needles` (stock per calculator syringe type) became `syringes`: user-defined syringe types (injection or reconstitution) each with its own stock.
   //     The bump is needed because a v2 app would read a reconstitution syringe as injection stock and deduct it on every dose.
+  //     Flexible dose times (state.shifts, protocol/step `timing`) were added to v3 additively: they are optional, missing values mean
+  //     "same times every day", and the number/keys of scheduled doses never change, so no schema bump (and no migration) is needed.
 
   // ---------- Reference data (vial sizes / compositions only; never doses) ----------
   const SYRINGES = [
@@ -252,6 +269,7 @@ const PepCore = (function () {
     { name: 'CJC-1295 (no DAC)', vials: [2, 5] },
     { name: 'Semaglutide', vials: [3, 5] },
     { name: 'Tirzepatide', vials: [5, 10, 15] },
+    { name: 'Retatrutide', vials: [5, 10, 15, 20] },
     { name: 'GHK-Cu', vials: [50] },
     { name: 'PT-141', vials: [10] },
     { name: 'Sermorelin', vials: [5] },
@@ -363,6 +381,81 @@ const PepCore = (function () {
   /** Effective frequency / dose times for a step: its own override, else the protocol default. */
   function freqFor(p, step) { return (step && step.freq) || p.freq || { type: 'daily', days: [], n: 2 }; }
   function timesFor(p, step) { return step && step.times && step.times.length ? step.times : p.times; }
+
+  // ---------- Flexible dose times (optional): by day of week and/or by shift / day type ----------
+  // Shift types and which one applies on a date live in `state.shifts`:
+  //   { enabled, types: [{id, name}], pattern: 'none' | 'weekly' | 'rotation', weekly: [7 type ids or '' (index 0 = Sunday)],
+  //     rotation: { start: 'YYYY-MM-DD', blocks: [{ typeId | '', days }] }, dates: { 'YYYY-MM-DD': typeId | 'none' } }
+  // A "times owner" (the protocol, or a titration step that sets its own dose times) may carry
+  //   timing: { dow: { '0'..'6': ['HH:MM' | '' per dose slot] }, shift: { <typeId>: ['HH:MM' | '' per dose slot] } }   ('' = normal time).
+  // Only clock times change. The number of doses per day, the doses, the frequency and the log keys (protocol|date|slot) never do,
+  // so dose counts, vial run-out projections and logged doses stay aligned whatever timing applies.
+  // Resolution for one dose slot on one date (first match wins, always the same answer):
+  //   1. Shift type for that date: a one-off pick for the date beats the repeating pattern (rotation or weekly). If the owner has a time
+  //      for that shift and slot, it is used.
+  //   2. The owner's time for that day of the week and slot.
+  //   3. The step's own dose times when the step sets them, otherwise the protocol's default dose times.
+  const DOW_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  /** Editable examples (shift timing is off until the user turns it on). */
+  const SHIFT_PRESETS = [{ id: 'day', name: 'Day shift' }, { id: 'night', name: 'Night shift' }, { id: 'off', name: 'Day off' }];
+  /** Repeating rotation templates (generic; the user can edit every block). */
+  const ROTATION_TEMPLATES = [
+    { id: '4d4o4n4o', label: '4 Day · 4 Off · 4 Night · 4 Off', blocks: [['day', 4], ['off', 4], ['night', 4], ['off', 4]] },
+    { id: '7d7o', label: '7 Day · 7 Off', blocks: [['day', 7], ['off', 7]] },
+    { id: '7d7n14o', label: '7 Day · 7 Night · 14 Off', blocks: [['day', 7], ['night', 7], ['off', 14]] },
+    { id: '2d2n4o', label: '2 Day · 2 Night · 4 Off', blocks: [['day', 2], ['night', 2], ['off', 4]] },
+  ];
+  function defaultShifts() {
+    return { enabled: false, types: SHIFT_PRESETS.map(function (t) { return { id: t.id, name: t.name }; }), pattern: 'none', weekly: ['', '', '', '', '', '', ''], rotation: { start: null, blocks: [] }, dates: {} };
+  }
+  function shiftTypeById(state, id) { const sh = state.shifts; return sh && id ? (sh.types || []).find(function (t) { return t.id === id; }) || null : null; }
+  /** Short tag for a shift type, e.g. "Night shift" -> "NS". */
+  function shiftAbbr(t) {
+    if (!t) return '';
+    const w = String(t.name || '').trim().split(/\s+/).filter(Boolean);
+    return (w.length > 1 ? w.slice(0, 2).map(function (x) { return x[0]; }).join('') : (w[0] || '?').slice(0, 2)).toUpperCase();
+  }
+  /** Which block of a repeating rotation covers `date` ({typeId, dayInBlock, block}), or null when the rotation is not set up. */
+  function rotationAt(rot, date) {
+    if (!rot || !isYmd(rot.start) || !Array.isArray(rot.blocks)) return null;
+    const total = rot.blocks.reduce(function (a, b) { return a + (b.days > 0 ? b.days : 0); }, 0);
+    if (!(total > 0)) return null;
+    let i = ((diffDays(rot.start, date) % total) + total) % total; // dates before the start continue the same pattern backwards
+    for (let k = 0; k < rot.blocks.length; k++) { const b = rot.blocks[k]; if (!(b.days > 0)) continue; if (i < b.days) return { typeId: b.typeId || '', dayInBlock: i + 1, block: k }; i -= b.days; }
+    return null;
+  }
+  /** Shift that applies on a date: { type (or null = no shift, normal times), source: 'date' | 'rotation' | 'weekly' }, or null when shifts are off / nothing is set. */
+  function shiftOn(state, date) {
+    const sh = state.shifts;
+    if (!sh || !sh.enabled) return null;
+    const pick = sh.dates && Object.prototype.hasOwnProperty.call(sh.dates, date) ? sh.dates[date] : undefined;
+    if (pick === 'none') return { type: null, source: 'date' };
+    if (pick && shiftTypeById(state, pick)) return { type: shiftTypeById(state, pick), source: 'date' };
+    return patternShift(state, date);
+  }
+  /** What the repeating pattern alone says for a date (ignores one-off picks). */
+  function patternShift(state, date) {
+    const sh = state.shifts;
+    if (!sh || !sh.enabled) return null;
+    if (sh.pattern === 'rotation') { const r = rotationAt(sh.rotation, date); if (r) return { type: shiftTypeById(state, r.typeId), source: 'rotation' }; }
+    if (sh.pattern === 'weekly') { const id = (sh.weekly || [])[dow(date)]; if (id) return { type: shiftTypeById(state, id), source: 'weekly' }; }
+    return null;
+  }
+  /** The timing rules that go with the dose times a step uses: the step's own when it sets its own times, else the protocol's. */
+  function timingFor(p, step) { return step && step.times && step.times.length ? step.timing || null : p.timing || null; }
+  function okTime(t) { return typeof t === 'string' && /^\d{2}:\d{2}$/.test(t) && +t.slice(0, 2) < 24 && +t.slice(3) < 60; }
+  /** Resolved dose times for protocol p on a date: [{label, time, base, src: 'shift' | 'dow' | 'default', srcLabel}], plus the shift. */
+  function resolveTimes(state, p, date) {
+    const step = stepFor(p, date), base = timesFor(p, step), tm = timingFor(p, step);
+    const sh = tm ? shiftOn(state, date) : null;
+    const shArr = tm && sh && sh.type && tm.shift ? tm.shift[sh.type.id] : null;
+    const dArr = tm && tm.dow ? tm.dow[String(dow(date))] : null;
+    return base.map(function (t, j) {
+      if (shArr && okTime(shArr[j])) return { label: t.label, time: shArr[j], base: t.time, src: 'shift', srcLabel: sh.type.name };
+      if (dArr && okTime(dArr[j])) return { label: t.label, time: dArr[j], base: t.time, src: 'dow', srcLabel: DOW_NAMES[dow(date)] + ' times' };
+      return { label: t.label, time: t.time, base: t.time, src: 'default', srcLabel: '' };
+    });
+  }
   /** Dose (mcg) for one time slot on a date. A step may give each slot its own dose (slotDoses); otherwise all slots use doseMcg. */
   function doseForSlot(p, date, slot) {
     const st = stepFor(p, date);
@@ -416,14 +509,14 @@ const PepCore = (function () {
     state.protocols.forEach(function (p) {
       if (!isScheduled(p, date)) return;
       const mix = resolveMix(state, p);
-      const step = stepFor(p, date);
-      timesFor(p, step).forEach(function (t, slot) {
+      const rt = resolveTimes(state, p, date);
+      rt.forEach(function (t, slot) {
         const key = logKey(p.id, date, slot);
         const log = state.logs[key] || null;
         const base = doseForSlot(p, date, slot);
         const doseMcg = log && log.doseMcg > 0 ? log.doseMcg : base;
         out.push({
-          key: key, protocol: p, date: date, slot: slot, time: log && log.time ? log.time : t.time, label: t.label, mix: mix,
+          key: key, protocol: p, date: date, slot: slot, time: log && log.time ? log.time : t.time, plannedTime: t.time, timesBase: t.base, timeSrc: t.src, timeRule: t.srcLabel, label: t.label, mix: mix,
           scheduledMcg: base, doseMcg: doseMcg, units: doseMcg > 0 ? unitsFor(mix, p.doseBy, doseMcg, p.syringeId) : NaN,
           log: log, status: log ? log.status : 'pending',
         });
@@ -532,7 +625,7 @@ const PepCore = (function () {
     const mix = resolveMix(state, p);
     const log = {
       protocolId: p.id, date: entry.date, slot: entry.slot, status: entry.status, doseMcg: doseMcg > 0 ? doseMcg : null,
-      time: entry.time || (timesFor(p, stepFor(p, entry.date))[entry.slot] || { time: '08:00' }).time, note: entry.note || '', loggedAt: new Date().toISOString(),
+      time: entry.time || (resolveTimes(state, p, entry.date)[entry.slot] || { time: '08:00' }).time, note: entry.note || '', loggedAt: new Date().toISOString(),
       units: doseMcg > 0 ? unitsFor(mix, p.doseBy, doseMcg, p.syringeId) : null,
     };
     if (entry.status === 'taken') {
@@ -817,6 +910,7 @@ const PepCore = (function () {
       settings: { expiryDays: 28, leadDays: 14, vialLowDoses: 3, swabPerDose: false, theme: 'auto', notifyDoses: false, notifyReorder: false, notifyLeadMin: 0, calIncludeDose: false },
       meta: { lastExport: null, lastInj: null, lastInjBy: {}, lastRecon: null },
       calc: defaultCalc(), stock: [], vials: [], bac: [], syringes: [defaultReconType()], swabs: [], protocols: [], logs: {},
+      shifts: defaultShifts(),
     };
   }
   function nnum(v) { const n = typeof v === 'number' ? v : parseFloat(v); return Number.isFinite(n) ? n : null; }
@@ -834,6 +928,33 @@ const PepCore = (function () {
     if (!Array.isArray(a) || !a.length) return null;
     return a.slice(0, 6).map(function (t) { return { label: str(t && t.label), time: /^\d{2}:\d{2}$/.test(str(t && t.time)) ? t.time : '08:00' }; });
   }
+  /** Shift setup (absent in saves made before flexible timing: loads as the default, i.e. off). */
+  function normShifts(x) {
+    const d = defaultShifts();
+    if (!x || typeof x !== 'object' || Array.isArray(x)) return d;
+    const types = [];
+    (Array.isArray(x.types) ? x.types : d.types).forEach(function (t) {
+      const id = str(t && t.id).trim(), name = str(t && t.name).trim().slice(0, 40);
+      if (id && name && !types.some(function (y) { return y.id === id; }) && types.length < 12) types.push({ id: id, name: name });
+    });
+    const has = function (id) { return types.some(function (t) { return t.id === id; }); };
+    const weekly = [0, 1, 2, 3, 4, 5, 6].map(function (i) { const v = Array.isArray(x.weekly) ? str(x.weekly[i]) : ''; return has(v) ? v : ''; });
+    const r = x.rotation && typeof x.rotation === 'object' ? x.rotation : {};
+    const blocks = (Array.isArray(r.blocks) ? r.blocks : []).slice(0, 16).map(function (b) { const id = str(b && b.typeId); return { typeId: has(id) ? id : '', days: Math.max(1, Math.min(60, Math.floor(nnum(b && b.days) || 1))) }; });
+    const dates = {};
+    if (x.dates && typeof x.dates === 'object' && !Array.isArray(x.dates)) Object.keys(x.dates).forEach(function (k) { const v = str(x.dates[k]); if (isYmd(k) && (v === 'none' || has(v))) dates[k] = v; });
+    return { enabled: x.enabled === true, types: types, pattern: ['none', 'weekly', 'rotation'].indexOf(x.pattern) >= 0 ? x.pattern : 'none', weekly: weekly,
+      rotation: { start: isYmd(r.start) ? r.start : null, blocks: blocks }, dates: dates };
+  }
+  /** Timing rules for n dose slots, or null when nothing valid is set ("same times every day"). */
+  function normTiming(t, n, typeIds) {
+    if (!t || typeof t !== 'object' || Array.isArray(t)) return null;
+    const slots = function (a) { if (!Array.isArray(a)) return null; const o = []; for (let i = 0; i < n; i++) o.push(okTime(a[i]) ? a[i] : ''); return o.some(Boolean) ? o : null; };
+    const out = { dow: {}, shift: {} };
+    if (t.dow && typeof t.dow === 'object') for (let i = 0; i < 7; i++) { const a = slots(t.dow[i] !== undefined ? t.dow[i] : t.dow[String(i)]); if (a) out.dow[String(i)] = a; }
+    if (t.shift && typeof t.shift === 'object') Object.keys(t.shift).forEach(function (k) { if (typeIds.indexOf(k) < 0) return; const a = slots(t.shift[k]); if (a) out.shift[k] = a; });
+    return Object.keys(out.dow).length || Object.keys(out.shift).length ? out : null;
+  }
   /** Validate and normalise untrusted data (import or localStorage). Throws Error with a readable message. */
   function normalizeState(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('That file is not a Peptide app backup.');
@@ -848,6 +969,8 @@ const PepCore = (function () {
       stock: [], vials: [], bac: [], syringes: [], swabs: [], protocols: [], logs: {},
     };
     const arr = function (k) { return Array.isArray(raw[k]) ? raw[k] : []; };
+    s.shifts = normShifts(raw.shifts);
+    const shiftIds = s.shifts.types.map(function (t) { return t.id; });
     s.settings.expiryDays = nnum(s.settings.expiryDays) || 28;
     s.settings.leadDays = nnum(s.settings.leadDays) === null ? 14 : nnum(s.settings.leadDays);
     s.settings.vialLowDoses = nnum(s.settings.vialLowDoses) === null ? 3 : nnum(s.settings.vialLowDoses);
@@ -922,8 +1045,13 @@ const PepCore = (function () {
           slotDoses = [];
           for (let i = 0; i < effLen; i++) { const d = nnum(st.slotDoses[i]); slotDoses.push(d > 0 ? d : doseMcg); }
         }
-        return { from: nnum(st && st.from) || 0, to: nnum(st && st.to) || 0, doseMcg: doseMcg, freq: st && st.freq && typeof st.freq === 'object' ? normFreq(st.freq) : null, times: stimes || null, slotDoses: slotDoses };
+        const so = { from: nnum(st && st.from) || 0, to: nnum(st && st.to) || 0, doseMcg: doseMcg, freq: st && st.freq && typeof st.freq === 'object' ? normFreq(st.freq) : null, times: stimes || null, slotDoses: slotDoses };
+        // Optional timing rules only exist on steps that set their own times (the key is omitted otherwise, so older saves stay byte-identical).
+        const stt = stimes ? normTiming(st.timing, stimes.length, shiftIds) : null;
+        if (stt) so.timing = stt;
+        return so;
       });
+      const ptiming = normTiming(x.timing, times.length, shiftIds);
       s.protocols.push({
         id: str(x.id), name: str(x.name) || 'Protocol', active: x.active !== false, vialId: x.vialId ? str(x.vialId) : null, stockId: x.stockId ? str(x.stockId) : null,
         comps: normComps(x.comps), bacMl: nnum(x.bacMl) || 0, doseBy: str(x.doseBy) || 'c0', syringeId: SYRINGES.some(function (y) { return y.id === x.syringeId; }) ? x.syringeId : DEFAULT_SYRINGE_ID,
@@ -931,6 +1059,7 @@ const PepCore = (function () {
         steps: steps, freq: normFreq(x.freq),
         times: times, note: str(x.note),
       });
+      if (ptiming) s.protocols[s.protocols.length - 1].timing = ptiming;
     });
     if (raw.logs && typeof raw.logs === 'object' && !Array.isArray(raw.logs)) {
       Object.keys(raw.logs).forEach(function (k) {
@@ -964,7 +1093,8 @@ const PepCore = (function () {
         const fireAt = at.getTime() - lead * 60000;
         const when = clock12(x.time);
         out.push({
-          id: x.key, protocolId: x.protocol.id, name: x.protocol.name, label: x.label, date: date, time: x.time, doseAt: at.getTime(), fireAt: fireAt,
+          // id = dose key; when a weekday/shift rule sets the time the time is part of the id, so switching today's shift re-arms the reminder at the new time.
+          id: x.timeSrc && x.timeSrc !== 'default' ? x.key + '@' + x.time : x.key, protocolId: x.protocol.id, name: x.protocol.name, label: x.label, date: date, time: x.time, doseAt: at.getTime(), fireAt: fireAt,
           title: lead > 0 ? 'Dose in ' + lead + ' min: ' + x.protocol.name : 'Dose due: ' + x.protocol.name,
           body: (x.label ? x.label + ' · ' : '') + when + ' · not logged yet. Tap to open Today.',
         });
@@ -1016,8 +1146,8 @@ const PepCore = (function () {
       for (let i = 0; i <= days && !truncated; i++) {
         const date = addDays(from, i);
         if (!isScheduled(p, date)) continue;
-        const mix = resolveMix(state, p), step = stepFor(p, date);
-        timesFor(p, step).forEach(function (tm, slot) {
+        const mix = resolveMix(state, p);
+        resolveTimes(state, p, date).forEach(function (tm, slot) { // each dose at its resolved time for that date (weekday / shift rules)
           if (truncated) return;
           const at = atTime(date, tm.time); if (!at) return;
           if (count >= max) { truncated = true; return; }
@@ -1050,6 +1180,8 @@ const PepCore = (function () {
     vialDoseCount: vialDoseCount, projectVial: projectVial, projectNeedleType: projectNeedleType, projectSyringe: projectSyringe, reconMixEvents: reconMixEvents, projectSwabs: projectSwabs, projectSupply: projectSupply,
     minutesOf: minutesOf, clock12: clock12, atTime: atTime, notifyLead: notifyLead, doseReminders: doseReminders, dueReminders: dueReminders, reorderAlerts: reorderAlerts, buildICS: buildICS,
     vialExpiryState: vialExpiryState, lowStock: lowStock, needleLabel: needleLabel, defaultCalc: defaultCalc, defaultState: defaultState, normalizeState: normalizeState,
+    DOW_NAMES: DOW_NAMES, SHIFT_PRESETS: SHIFT_PRESETS, ROTATION_TEMPLATES: ROTATION_TEMPLATES, defaultShifts: defaultShifts, shiftTypeById: shiftTypeById, shiftAbbr: shiftAbbr,
+    rotationAt: rotationAt, shiftOn: shiftOn, patternShift: patternShift, timingFor: timingFor, resolveTimes: resolveTimes, normShifts: normShifts, normTiming: normTiming, okTime: okTime,
   };
 })();
 
@@ -1175,8 +1307,14 @@ const PepCore = (function () {
       }).join('') + '</select>' + hint + '</label>';
       case 'textarea': return '<label class="f"><span class="l">' + esc(f.label) + '</span><textarea name="' + f.name + '" placeholder="' + esc(f.placeholder || '') + '">' + esc(v) + '</textarea></label>';
       case 'number': return '<label class="f"><span class="l">' + esc(f.label) + '</span><input type="number" inputmode="decimal" step="any" min="0" name="' + f.name + '" value="' + esc(v) + '" placeholder="' + esc(f.placeholder || '') + '">' + hint + '</label>';
-      default: return '<label class="f"><span class="l">' + esc(f.label) + '</span><input type="' + (f.type || 'text') + '" name="' + f.name + '" value="' + esc(v) + '" placeholder="' + esc(f.placeholder || '') + '">' + hint + '</label>';
+      default: return '<label class="f"><span class="l">' + esc(f.label) + '</span><input type="' + (f.type || 'text') + '" name="' + f.name + '" value="' + esc(v) + '" placeholder="' + esc(f.placeholder || '') + '"' + (f.list ? ' list="' + f.list + '" autocomplete="off"' : '') + '>' + hint + '</label>';
     }
+  }
+  /** Preset peptide names (vial sizes only, never doses) offered as suggestions in inventory name fields. */
+  function pepNamesDatalist() {
+    const names = C.PRESETS.map(function (p) { return p.name; });
+    C.BLENDS.forEach(function (b) { b.comps.forEach(function (c) { if (names.indexOf(c.name) < 0) names.push(c.name); }); });
+    return '<datalist id="pep-names">' + names.map(function (n) { return '<option value="' + esc(n) + '"></option>'; }).join('') + '</datalist>';
   }
   function flatFields(fields) { return fields.reduce(function (a, f) { return a.concat(f.row ? f.row : [f]); }, []); }
   function readForm(form, fields) {
@@ -1192,7 +1330,7 @@ const PepCore = (function () {
   }
   /** onSubmit(values) returns an error string to keep the dialog open, or nothing to close it. */
   function openForm(o) {
-    const body = '<div class="stack">' + o.fields.map(fieldHTML).join('') + '</div>';
+    const body = '<div class="stack">' + o.fields.map(fieldHTML).join('') + '</div>' + (flatFields(o.fields).some(function (f) { return f.list === 'pep-names'; }) ? pepNamesDatalist() : '');
     const foot = (o.extraFooter || '') + '<button type="button" class="btn" data-action="dlg-close">Cancel</button><button type="submit" class="btn primary">' + esc(o.submitLabel || 'Save') + '</button>';
     openDlg(dlgShell(o.title, (o.intro || '') + body, foot), {
       submit: function (form) {
@@ -1479,6 +1617,14 @@ const PepCore = (function () {
   function freqLabel(f) {
     return f.type === 'weekdays' ? [1, 2, 3, 4, 5, 6, 0].filter(function (d) { return f.days.indexOf(d) >= 0; }).map(function (d) { return DAY_NAMES[d]; }).join(', ') : f.type === 'everyN' ? 'Every ' + f.n + ' days' : 'Daily';
   }
+  /** "Night shift, Day off, Tue, Thu" for a timing rule set ('' when times are the same every day). */
+  function timingSummary(tm) {
+    if (!tm) return '';
+    const out = [];
+    Object.keys(tm.shift || {}).forEach(function (id) { const t = C.shiftTypeById(state, id); if (t) out.push(t.name + (state.shifts.enabled ? '' : ' (shifts off)')); });
+    [1, 2, 3, 4, 5, 6, 0].forEach(function (n) { if (tm.dow && tm.dow[String(n)]) out.push(DAY_NAMES[n]); });
+    return out.join(', ');
+  }
   function timesLabel(times) { return times.map(function (x) { return x.label + ' ' + fmtTime(x.time); }).join(', '); }
   function expiryPill(v) {
     const s = C.vialExpiryState(v, today());
@@ -1495,7 +1641,8 @@ const PepCore = (function () {
     const units = x.log && x.log.units > 0 ? x.log.units : x.units;
     const comps = x.mix.comps;
     const basisName = C.basisIndex(comps, p.doseBy) < 0 ? 'total blend' : comps[C.basisIndex(comps, p.doseBy)].name;
-    let h = '<div class="dose ' + cls + '"><div class="dose-top"><div><span class="dose-time">' + esc(fmtTime(x.time)) + '</span> <span class="muted">' + esc(x.label) + '</span> · <span class="dose-name">' + esc(p.name) + '</span></div>' + pill + '</div>';
+    const rule = x.timeSrc && x.timeSrc !== 'default' ? '<span class="pill info trule" title="Dose time rule for this day (normal time ' + esc(fmtTime(x.timesBase || '')) + ')">' + esc(x.timeRule + ' · ' + fmtTime(x.plannedTime)) + '</span>' : '';
+    let h = '<div class="dose ' + cls + '"><div class="dose-top"><div><span class="dose-time">' + esc(fmtTime(x.time)) + '</span> <span class="muted">' + esc(x.label) + '</span> · <span class="dose-name">' + esc(p.name) + '</span>' + rule + '</div>' + pill + '</div>';
     if (x.doseMcg > 0) {
       h += '<div style="margin:6px 0"><span class="dose-big">' + (Number.isFinite(units) ? fmt(units, 2) + ' units' : '— units') + '</span> <span class="muted">on ' + esc(syr.label) + '</span></div>';
       h += '<div class="dose-meta"><span><b>' + fmt(x.doseMcg, 3) + ' mcg</b> (' + fmt(x.doseMcg / 1000, 4) + ' mg)' + (comps.length > 1 ? ' of ' + esc(basisName) : '') + '</span>' +
@@ -1542,7 +1689,7 @@ const PepCore = (function () {
     const skipped = doses.filter(function (x) { return x.status === 'skipped'; }).length;
     let h = '<div class="datebar"><button class="btn" data-action="date-shift" data-v="-1" aria-label="Previous day">◀</button><div class="title">' + esc(fmtDate(date, { year: true })) + (isToday ? ' <span class="pill info">Today</span>' : '') + '</div>' +
       '<input type="date" value="' + date + '" data-date-input style="width:auto" aria-label="Choose date"><button class="btn" data-action="date-shift" data-v="1" aria-label="Next day">▶</button>' + (isToday ? '' : '<button class="btn" data-action="date-today">Today</button>') + '</div>';
-    h += lowBannerHTML();
+    h += shiftBarHTML(date) + lowBannerHTML();
     if (!state.protocols.length) {
       h += '<div class="card empty"><p><b>No protocols yet.</b></p><p>Create one in the Planner to see scheduled doses and syringe units here.</p><p><button class="btn primary" data-action="goto" data-v="planner">Open Planner</button> <button class="btn" data-action="load-sample">Load demo data</button></p></div>';
     } else if (!doses.length) {
@@ -1552,6 +1699,22 @@ const PepCore = (function () {
     }
     h += '<p class="footer">' + esc(DISCLAIMER) + '</p>';
     $('#view').innerHTML = h;
+  }
+  /** One-tap shift pill for the day shown (only when shift types are switched on). Changing it re-times that day's doses straight away. */
+  function shiftBarHTML(date) {
+    const sh = state.shifts;
+    if (!sh || !sh.enabled || !sh.types.length) return '';
+    const pat = C.patternShift(state, date), cur = C.shiftOn(state, date);
+    const pick = Object.prototype.hasOwnProperty.call(sh.dates, date) ? sh.dates[date] : '';
+    const via = sh.pattern === 'rotation' ? ' (rotation)' : sh.pattern === 'weekly' ? ' (weekly)' : '';
+    const opts = [{ v: '', l: pat ? (pat.type ? pat.type.name : 'No shift') + via : 'Not set (normal times)' }].concat(sh.types.map(function (t) { return { v: t.id, l: t.name }; }));
+    if (pat) opts.push({ v: 'none', l: 'No shift (normal times)' });
+    const day = date === today() ? 'Today' : fmtDate(date);
+    let h = '<div class="shiftbar"><label>' + esc(day) + ':<select data-shift-pick data-date="' + date + '" aria-label="Shift or day type for ' + esc(fmtDate(date, { year: true })) + '">' +
+      opts.map(function (o) { return '<option value="' + esc(o.v) + '"' + (o.v === pick ? ' selected' : '') + '>' + esc(o.l) + '</option>'; }).join('') + '</select></label>';
+    if (cur && cur.source === 'date' && pat) h += '<span class="small muted">One-off for this day · pattern says ' + esc(pat.type ? pat.type.name : 'no shift') + '</span>';
+    else if (!cur) h += '<span class="small muted">Tap to set this day’s shift</span>';
+    return h + '</div>';
   }
   function findDose(key) {
     const parts = key.split('|');
@@ -1619,12 +1782,14 @@ const PepCore = (function () {
       const doses = s.slotDoses || times.length === 1
         ? times.map(function (tm, i) { return (times.length > 1 ? esc(tm.label) + ' ' : '') + '<b>' + fmt(doseOf(i), 3) + ' mcg</b>' + unitTxt(doseOf(i)); }).join(' · ')
         : '<b>' + fmt(s.doseMcg, 3) + ' mcg</b> each' + unitTxt(s.doseMcg);
+      const vary = timingSummary(C.timingFor(p, s));
       return '<div class="steprow' + (cur ? ' cur' : '') + '"><div class="sr-head"><b>' + (s.from === s.to ? 'Week ' + s.from : 'Weeks ' + s.from + '–' + s.to) + '</b>' + (cur ? ' <span class="pill ok">now</span>' : '') + ' <span class="pill">≈ ' + dpw + ' dose' + (dpw === 1 ? '' : 's') + '/wk</span>' + (own ? ' <span class="pill info">own schedule</span>' : '') + '</div>' +
-        '<div class="small">' + esc(freqLabel(f)) + ' · ' + esc(timesLabel(times)) + '</div><div class="small">' + doses + '</div></div>';
+        '<div class="small">' + esc(freqLabel(f)) + ' · ' + esc(timesLabel(times)) + (vary ? ' · <span class="muted">times vary: ' + esc(vary) + '</span>' : '') + '</div><div class="small">' + doses + '</div></div>';
     }).join('');
     const w = C.weekOf(p, t);
     let h = '<div class="item"><div class="item-head"><div><div class="item-title">' + esc(p.name) + '</div><div class="small muted">' + esc(C.mixTitle(mix.comps) || 'No mix details') + (mix.bacMl > 0 ? ' · ' + fmt(mix.bacMl, 3) + ' mL BAC' : '') + '</div></div><span class="pill ' + pillCls + '">' + st[0].toUpperCase() + st.slice(1) + '</span></div>';
-    h += '<div class="kv" style="margin:8px 0"><span>Default: ' + esc(freqLabel(p.freq)) + ' · ' + esc(timesLabel(p.times)) + '</span>' +
+    const pv = timingSummary(p.timing);
+    h += '<div class="kv" style="margin:8px 0"><span>Default: ' + esc(freqLabel(p.freq)) + ' · ' + esc(timesLabel(p.times)) + (pv ? ' · times vary: ' + esc(pv) : '') + '</span>' +
       '<span>' + fmtDate(p.start) + ' → ' + fmtDate(C.cycleEnd(p)) + ' (' + p.weeks + ' wk)</span>' + (st === 'active' ? '<span><b>Week ' + w + ' of ' + p.weeks + '</b></span>' : '') + '<span>' + esc(syr.label) + '</span></div>';
     h += '<div class="steplist">' + stepRows + '</div>';
     if (mix.vial) h += '<p class="small"><b>' + esc(mix.vial.name) + '</b> · ' + esc(remainingText(mix.vial)) + ' left' + (Number.isFinite(vialMlLeft(mix.vial)) ? ' (≈' + fmt(vialMlLeft(mix.vial), 2) + ' mL)' : '') + '<br>' + vialProjHTML(mix.vial) + '</p>';
@@ -1643,8 +1808,8 @@ const PepCore = (function () {
       const d = C.addDays(start, i);
       const ds = C.dosesOn(state, d);
       const taken = ds.filter(function (x) { return x.status === 'taken'; }).length;
-      const dd = C.parseYmd(d);
-      h += '<button data-action="cal-day" data-v="' + d + '" class="' + (d === t ? 'today ' : '') + (ds.length ? '' : 'off ') + (ds.length && taken === ds.length ? 'alldone' : '') + '" aria-label="' + esc(fmtDate(d) + ': ' + taken + ' of ' + ds.length + ' doses taken') + '"><span class="n">' + dd.getDate() + (dd.getDate() === 1 || i === 0 ? ' <span class="muted" style="font-weight:400">' + MONTHS[dd.getMonth()] + '</span>' : '') + '</span>' + (ds.length ? '<span class="c">' + taken + '/' + ds.length + '</span>' : '') + '</button>';
+      const dd = C.parseYmd(d), so = C.shiftOn(state, d);
+      h += '<button data-action="cal-day" data-v="' + d + '" class="' + (d === t ? 'today ' : '') + (ds.length ? '' : 'off ') + (ds.length && taken === ds.length ? 'alldone' : '') + '" aria-label="' + esc(fmtDate(d) + ': ' + taken + ' of ' + ds.length + ' doses taken' + (so && so.type ? ', ' + so.type.name : '')) + '"><span class="n">' + dd.getDate() + (dd.getDate() === 1 || i === 0 ? ' <span class="muted" style="font-weight:400">' + MONTHS[dd.getMonth()] + '</span>' : '') + '</span>' + (ds.length ? '<span class="c">' + taken + '/' + ds.length + '</span>' : '') + (so && so.type ? '<span class="sh" title="' + esc(so.type.name) + '">' + esc(C.shiftAbbr(so.type)) + '</span>' : '') + '</button>';
     }
     return h + '</div></div>';
   }
@@ -1652,8 +1817,114 @@ const PepCore = (function () {
     let h = '<div class="sec-title" style="margin-top:0"><h2>Protocols</h2><button class="btn primary" data-action="proto-new">+ New protocol</button></div>';
     if (!state.protocols.length) h += '<div class="card empty"><p><b>No protocols yet.</b></p><p>A protocol schedules doses over a cycle: titration steps by week, frequency, and up to several doses per day. Logged doses deduct from the linked vial and your syringe stock.</p><p><button class="btn primary" data-action="proto-new">+ New protocol</button> <button class="btn" data-action="load-sample">Load demo data</button></p></div>';
     else h += state.protocols.map(protocolCardHTML).join('');
-    h += calendarHTML() + '<p class="footer">' + esc(DISCLAIMER) + '</p>';
+    h += shiftCardHTML() + calendarHTML() + '<p class="footer">' + esc(DISCLAIMER) + '</p>';
     $('#view').innerHTML = h;
+  }
+  function rotationText(sh) {
+    return sh.rotation.blocks.map(function (b) { const t = C.shiftTypeById(state, b.typeId); return b.days + ' ' + (t ? t.name : 'no shift'); }).join(' · ');
+  }
+  function shiftCardHTML() {
+    const sh = state.shifts;
+    let h = '<div class="card" id="shift-card"><div class="card-head"><h2>Shifts &amp; day types</h2><button class="btn sm" data-action="shift-setup">' + (sh.enabled ? 'Edit…' : 'Set up…') + '</button></div>';
+    if (!sh.enabled) return h + '<p class="small muted">Off: every protocol uses the same dose times each day. Turn it on if you work shifts, so a protocol can use different times on day shifts, night shifts and days off (or on set weekdays).</p></div>';
+    const cur = C.shiftOn(state, today());
+    const how = sh.pattern === 'rotation' ? 'Rotation from ' + fmtDate(sh.rotation.start, { year: true }) + ': ' + rotationText(sh) : sh.pattern === 'weekly' ? 'Same every week' : 'You pick each day on the Today tab';
+    h += '<p class="small">' + esc(sh.types.map(function (t) { return t.name; }).join(', ')) + '<br><span class="muted">' + esc(how) + '</span></p>';
+    h += '<p class="small">Today: <b>' + esc(cur && cur.type ? cur.type.name : 'No shift (normal times)') + '</b></p>';
+    return h + '</div>';
+  }
+  // ----- Shift / day types setup (working copy kept until Save) -----
+  function shiftPreviewHTML(w) {
+    const tmp = { shifts: C.normShifts(Object.assign({}, w, { enabled: true })) };
+    const start = today();
+    let h = '<div class="shgrid">';
+    for (let i = 0; i < 14; i++) {
+      const d = C.addDays(start, i), so = C.shiftOn(tmp, d), dd = C.parseYmd(d);
+      h += '<div class="' + (i === 0 ? 't' : '') + '"><b>' + DAY_NAMES[dd.getDay()] + ' ' + dd.getDate() + '</b>' + esc(so && so.type ? so.type.name : '—') + '</div>';
+    }
+    return h + '</div>';
+  }
+  function shiftSetupHTML(w) {
+    const typeOpts = function (cur, noneLabel) { return '<option value=""' + (!cur ? ' selected' : '') + '>' + esc(noneLabel) + '</option>' + w.types.map(function (t) { return '<option value="' + esc(t.id) + '"' + (t.id === cur ? ' selected' : '') + '>' + esc(t.name || 'Unnamed') + '</option>'; }).join(''); };
+    let h = '<div class="stack"><label class="chk"><input type="checkbox" data-sen' + (w.enabled ? ' checked' : '') + '> Use shift / day types for dose times</label>' +
+      '<p class="small muted" style="margin:0">Then tick “Vary times by day / shift” in a protocol and enter a time for each shift. Only the clock time changes: doses, how often and vial tracking stay the same. You choose every time; the app suggests none.</p>';
+    if (w.enabled) {
+      h += '<div class="stepbox"><h3>Your shift / day types</h3><div class="stack" style="margin-top:6px">' + w.types.map(function (t, i) {
+        return '<div class="shrow two"><input type="text" maxlength="40" data-stname="' + i + '" value="' + esc(t.name) + '" aria-label="Name of shift / day type ' + (i + 1) + '"><button type="button" class="btn sm danger" data-action="dlg-sh-del" data-i="' + i + '" aria-label="Remove ' + esc(t.name) + '">✕</button></div>';
+      }).join('');
+      const missing = C.SHIFT_PRESETS.filter(function (p) { return !w.types.some(function (t) { return t.id === p.id; }); });
+      h += '<div class="chips">' + missing.map(function (p) { return '<button type="button" class="chip" data-action="dlg-sh-preset" data-v="' + p.id + '">+ ' + esc(p.name) + '</button>'; }).join('') + (w.types.length < 12 ? '<button type="button" class="chip" data-action="dlg-sh-add">+ Custom type</button>' : '') + '</div></div></div>';
+      h += '<div class="stepbox"><h3>Which one applies each day?</h3><div class="stack" style="margin-top:6px">' + seg('dlg-sh-pattern', [{ v: 'none', l: 'Pick daily' }, { v: 'weekly', l: 'Weekly' }, { v: 'rotation', l: 'Rotation' }], w.pattern);
+      if (w.pattern === 'none') h += '<p class="small muted" style="margin:0">On the Today tab, tap the shift pill to set the day’s shift. Days you don’t set use the normal times.</p>';
+      if (w.pattern === 'weekly') h += [1, 2, 3, 4, 5, 6, 0].map(function (n) { return '<label class="f"><span class="l">' + DAY_NAMES[n] + '</span><select data-wk="' + n + '">' + typeOpts(w.weekly[n], 'No shift (normal times)') + '</select></label>'; }).join('');
+      if (w.pattern === 'rotation') {
+        h += '<label class="f" style="max-width:240px"><span class="l">First day of the rotation</span><input type="date" data-rstart value="' + esc(w.rotation.start || '') + '"></label>';
+        if (w.rotation.blocks.length) h += '<div class="shrow small muted"><span>Shift / day type, in order</span><span>Days</span><span></span></div>';
+        h += w.rotation.blocks.map(function (b, i) {
+          return '<div class="shrow"><select data-rbtype="' + i + '" aria-label="Block ' + (i + 1) + ' shift">' + typeOpts(b.typeId, 'No shift (normal times)') + '</select><input type="number" inputmode="numeric" min="1" max="60" step="1" data-rbdays="' + i + '" value="' + esc(b.days) + '" aria-label="Block ' + (i + 1) + ' days"><button type="button" class="btn sm" data-action="dlg-sh-bdel" data-i="' + i + '" aria-label="Remove block ' + (i + 1) + '">✕</button></div>';
+        }).join('');
+        h += '<div class="row">' + (w.rotation.blocks.length < 16 ? '<button type="button" class="btn sm fit" data-action="dlg-sh-badd">+ Add block</button>' : '') + '</div>';
+        h += '<div class="small muted">Or start from a pattern (edit it after):</div><div class="chips">' + C.ROTATION_TEMPLATES.map(function (tp) { return '<button type="button" class="chip" data-action="dlg-sh-tpl" data-v="' + tp.id + '">' + esc(tp.label) + '</button>'; }).join('') + '</div>';
+      }
+      h += '<p class="small muted" style="margin:0">A one-off pick on the Today tab always wins over the pattern for that date.</p></div></div>';
+      h += '<div class="stepbox"><h3>Next 14 days</h3><div id="sh-preview" style="margin-top:6px">' + shiftPreviewHTML(w) + '</div></div>';
+      const nd = Object.keys(w.dates).length;
+      if (nd) h += '<div class="row"><button type="button" class="btn sm fit" data-action="dlg-sh-cleardates">Clear ' + nd + ' one-off day pick' + (nd === 1 ? '' : 's') + '</button></div>';
+    }
+    h += '</div>';
+    return dlgShell('Shifts & day types', h, '<button type="button" class="btn" data-action="dlg-close">Cancel</button><button type="submit" class="btn primary">Save</button>');
+  }
+  function openShiftSetup() {
+    const w = clone(state.shifts);
+    if (!w.rotation.start) w.rotation.start = today();
+    const rr = function () { const sc = dlg.scrollTop; openDlg(shiftSetupHTML(w), ctl); dlg.scrollTop = sc; };
+    const preview = function () { const el = $('#sh-preview'); if (el) el.innerHTML = shiftPreviewHTML(w); };
+    const ensure = function (id) { if (!w.types.some(function (t) { return t.id === id; })) { const p = C.SHIFT_PRESETS.find(function (x) { return x.id === id; }); w.types.push({ id: id, name: p ? p.name : id }); } };
+    const ctl = {
+      input: function (e) {
+        const t = e.target, ds = t.dataset;
+        if (ds.stname !== undefined) w.types[+ds.stname].name = t.value;
+        else if (ds.rbdays !== undefined) w.rotation.blocks[+ds.rbdays].days = Math.max(1, Math.min(60, parseInt(t.value, 10) || 1));
+        else if (ds.rstart !== undefined) { if (C.isYmd(t.value)) w.rotation.start = t.value; }
+        else return;
+        preview();
+      },
+      change: function (e) {
+        const t = e.target, ds = t.dataset;
+        if (ds.sen !== undefined) { w.enabled = t.checked; rr(); }
+        else if (ds.wk !== undefined) { w.weekly[+ds.wk] = t.value; preview(); }
+        else if (ds.rbtype !== undefined) { w.rotation.blocks[+ds.rbtype].typeId = t.value; preview(); }
+      },
+      click: function (a, d) {
+        if (a === 'dlg-sh-pattern') w.pattern = d.v;
+        else if (a === 'dlg-sh-preset') ensure(d.v);
+        else if (a === 'dlg-sh-add') w.types.push({ id: C.uid(), name: 'Shift ' + (w.types.length + 1) });
+        else if (a === 'dlg-sh-del') {
+          const id = w.types[+d.i].id; w.types.splice(+d.i, 1);
+          w.weekly = w.weekly.map(function (x) { return x === id ? '' : x; });
+          w.rotation.blocks.forEach(function (b) { if (b.typeId === id) b.typeId = ''; });
+          Object.keys(w.dates).forEach(function (k) { if (w.dates[k] === id) delete w.dates[k]; });
+        }
+        else if (a === 'dlg-sh-badd') w.rotation.blocks.push({ typeId: w.types[0] ? w.types[0].id : '', days: 4 });
+        else if (a === 'dlg-sh-bdel') w.rotation.blocks.splice(+d.i, 1);
+        else if (a === 'dlg-sh-tpl') {
+          const tp = C.ROTATION_TEMPLATES.find(function (x) { return x.id === d.v; }); if (!tp) return;
+          tp.blocks.forEach(function (b) { ensure(b[0]); });
+          w.rotation.blocks = tp.blocks.map(function (b) { return { typeId: b[0], days: b[1] }; });
+        }
+        else if (a === 'dlg-sh-cleardates') w.dates = {};
+        else return;
+        rr();
+      },
+      submit: function () {
+        w.types.forEach(function (t) { t.name = String(t.name || '').trim(); });
+        if (w.enabled && w.types.some(function (t) { return !t.name; })) { setDlgErr('Give every shift / day type a name (or remove it).'); return; }
+        if (w.enabled && w.pattern === 'rotation' && (!C.isYmd(w.rotation.start) || !w.rotation.blocks.length)) { setDlgErr('A rotation needs a first day and at least one block.'); return; }
+        state.shifts = C.normShifts(w);
+        save(); closeDlg(); render(); toast(state.shifts.enabled ? 'Shifts saved' : 'Shift timing is off');
+      },
+    };
+    openDlg(shiftSetupHTML(w), ctl);
   }
 
   // ----- Protocol editor (draft kept in memory; dialog re-rendered on structural changes) -----
@@ -1663,13 +1934,13 @@ const PepCore = (function () {
   const mult = function (d) { return d.doseUnit === 'mg' ? 1000 : 1; };
   const toUnit = function (mcg, d) { return String(Math.round(mcg / mult(d) * 1e6) / 1e6); };
   function newStep(d, from, to) {
-    return { from: String(from), to: String(to), dose: '', perSlot: false, slotDoses: [], custom: false, freq: clone(d.freq), times: clone(d.times) };
+    return { from: String(from), to: String(to), dose: '', perSlot: false, slotDoses: [], custom: false, freq: clone(d.freq), times: clone(d.times), timing: clone(d.timing) };
   }
   function newDraft() {
     const av = state.vials.filter(function (v) { return v.status === 'active'; });
     const d = { id: null, name: '', active: true, sourceKind: av.length ? 'vial' : state.stock.length ? 'stock' : 'adhoc', vialId: av.length ? av[0].id : null, stockId: state.stock.length ? state.stock[0].id : null,
       comps: [{ name: '', mg: '' }], bacMl: '', doseBy: 'c0', syringeId: C.DEFAULT_SYRINGE_ID, useNeedle: true, needleId: null, start: today(), weeks: '4', doseUnit: 'mcg',
-      steps: [], freq: { type: 'daily', days: [1, 2, 3, 4, 5], n: '2' }, times: [{ label: 'AM', time: '08:00' }], note: '' };
+      steps: [], freq: { type: 'daily', days: [1, 2, 3, 4, 5], n: '2' }, times: [{ label: 'AM', time: '08:00' }], timing: draftTiming(null), note: '' };
     d.steps.push(newStep(d, 1, 4));
     return d;
   }
@@ -1677,15 +1948,39 @@ const PepCore = (function () {
     const kind = p.vialId && state.vials.some(function (v) { return v.id === p.vialId; }) ? 'vial' : p.stockId && state.stock.some(function (s) { return s.id === p.stockId; }) ? 'stock' : 'adhoc';
     const d = { id: p.id, name: p.name, active: p.active !== false, sourceKind: kind, vialId: p.vialId, stockId: p.stockId, comps: p.comps.length ? p.comps.map(function (c) { return { name: c.name, mg: String(c.mg) }; }) : [{ name: '', mg: '' }],
       bacMl: p.bacMl ? String(p.bacMl) : '', doseBy: p.doseBy, syringeId: p.syringeId, useNeedle: p.useNeedle !== false, needleId: p.needleId, start: p.start, weeks: String(p.weeks), doseUnit: p.doseUnit,
-      steps: [], freq: { type: p.freq.type, days: p.freq.days.slice(), n: String(p.freq.n) }, times: p.times.map(function (t) { return { label: t.label, time: t.time }; }), note: p.note || '' };
+      steps: [], freq: { type: p.freq.type, days: p.freq.days.slice(), n: String(p.freq.n) }, times: p.times.map(function (t) { return { label: t.label, time: t.time }; }), timing: draftTiming(p.timing), note: p.note || '' };
     d.steps = p.steps.map(function (s) {
       const st = newStep(d, s.from, s.to);
+      if (s.times) st.timing = draftTiming(s.timing);
       st.dose = toUnit(s.doseMcg, d);
       if (s.freq || s.times) { st.custom = true; if (s.freq) st.freq = { type: s.freq.type, days: s.freq.days.slice(), n: String(s.freq.n) }; if (s.times) st.times = s.times.map(function (t) { return { label: t.label, time: t.time }; }); }
       if (s.slotDoses) { st.perSlot = true; st.slotDoses = s.slotDoses.map(function (x) { return toUnit(x, d); }); }
       return st;
     });
     return d;
+  }
+  /** Editor copy of a timing rule set: {on, dow, shift}; on = "Vary times by day / shift" ticked. */
+  function draftTiming(t) { return { on: !!t, dow: t && t.dow ? clone(t.dow) : {}, shift: t && t.shift ? clone(t.shift) : {} }; }
+  function cleanTiming(tm, n) { return tm && tm.on ? C.normTiming({ dow: tm.dow, shift: tm.shift }, n, state.shifts.types.map(function (t) { return t.id; })) : null; }
+  function spliceTiming(tm, j) { if (!tm) return; ['dow', 'shift'].forEach(function (k) { Object.keys(tm[k] || {}).forEach(function (key) { if (Array.isArray(tm[k][key])) tm[k][key].splice(j, 1); }); }); }
+  /** "Vary times by day / shift" block for one set of dose times. own = 'p' (protocol default) or the step index. */
+  function timingEditorHTML(tm, times, own) {
+    let h = '<div class="timing"><label class="chk"><input type="checkbox" data-tvary="' + own + '"' + (tm.on ? ' checked' : '') + '> Vary times by day / shift</label>';
+    if (!tm.on) return h + '</div>';
+    h += '<p class="small muted" style="margin:2px 0 6px">Leave a box blank to keep the normal time. For each dose, a shift time wins over a weekday time. Only the clock time changes; doses and how often stay the same.</p>';
+    const n = times.length;
+    const head = '<div class="tgrid" style="--n:' + n + '"><span></span>' + times.map(function (t) { return '<span class="small muted">' + esc((t.label || 'Dose') + ' · ' + (t.time ? fmtTime(t.time) : '')) + '</span>'; }).join('') + '</div>';
+    const row = function (kind, key, name) {
+      const cur = (tm[kind] && tm[kind][key]) || [];
+      return '<div class="tgrid" style="--n:' + n + '"><span class="small"><b>' + esc(name) + '</b></span>' + times.map(function (t, j) {
+        return '<input type="time" data-tt="' + own + ':' + kind + ':' + esc(key) + ':' + j + '" value="' + esc(cur[j] || '') + '" aria-label="' + esc(name + ' · ' + (t.label || 'dose ' + (j + 1)) + ' time') + '">';
+      }).join('') + '</div>';
+    };
+    const sh = state.shifts;
+    if (sh.enabled && sh.types.length) h += '<div class="small muted" style="margin-top:4px">By shift / day type</div>' + head + sh.types.map(function (t) { return row('shift', t.id, t.name); }).join('');
+    else h += '<p class="small" style="margin:0 0 6px">For times per shift (e.g. night shift vs day off), turn on <b>Shifts &amp; day types</b> in the Planner.</p>';
+    h += '<div class="small muted" style="margin-top:8px">By day of week</div>' + head + [1, 2, 3, 4, 5, 6, 0].map(function (d) { return row('dow', String(d), DAY_NAMES[d]); }).join('');
+    return h + '</div>';
   }
   /** Keep every per-time dose list the same length as the step's effective dose times. */
   function normalizeSlots(d) {
@@ -1719,6 +2014,7 @@ const PepCore = (function () {
     if (!C.isYmd(d.start)) errors.push('Choose a start date.');
     const p = { id: d.id || C.uid(), name: d.name.trim(), active: d.active, vialId: null, stockId: null, comps: [], bacMl: 0, doseBy: d.doseBy, syringeId: d.syringeId, useNeedle: d.useNeedle, needleId: d.needleId || null,
       start: d.start, weeks: weeks >= 1 ? weeks : 1, doseUnit: d.doseUnit, steps: [], freq: cleanFreq(d.freq), times: cleanTimes(d.times), note: d.note.trim() };
+    const pt = cleanTiming(d.timing, p.times.length); if (pt) p.timing = pt;
     if (d.sourceKind === 'vial') { if (!state.vials.some(function (v) { return v.id === d.vialId; })) errors.push('Choose a reconstituted vial, or switch the source.'); else p.vialId = d.vialId; }
     else {
       const bac = num(d.bacMl);
@@ -1741,6 +2037,7 @@ const PepCore = (function () {
       const step = { from: parseInt(s.from, 10) || 0, to: parseInt(s.to, 10) || 0, doseMcg: slot ? slot[0] : (num(s.dose) || 0) * m, freq: null, times: null, slotDoses: slot };
       if (s.custom) {
         step.freq = cleanFreq(s.freq); step.times = cleanTimes(s.times);
+        const stt = cleanTiming(s.timing, step.times.length); if (stt) step.timing = stt;
         checkSchedule(step.freq, s.freq.n, step.times, 'Step ' + (i + 1) + ': ', errors);
       }
       p.steps.push(step);
@@ -1774,13 +2071,14 @@ const PepCore = (function () {
     let h = '<div class="stepcard"><div class="card-head" style="margin-bottom:8px"><h3>Step ' + (i + 1) + '</h3>' + (d.steps.length > 1 ? '<button type="button" class="btn sm danger" data-action="dlg-step-del" data-i="' + i + '">Remove step</button>' : '') + '</div>';
     h += '<div class="row"><label class="f"><span class="l">From week</span><input type="number" inputmode="numeric" min="1" step="1" data-step="' + i + ':from" value="' + esc(s.from) + '"></label><label class="f"><span class="l">To week</span><input type="number" inputmode="numeric" min="1" step="1" data-step="' + i + ':to" value="' + esc(s.to) + '"></label></div>';
     h += '<div class="small muted" style="margin:10px 0 4px">Schedule for these weeks</div>' + seg('dlg-step-sched', [{ v: 'default', l: 'Protocol default' }, { v: 'custom', l: 'Custom for this step' }], s.custom ? 'custom' : 'default', ' data-i="' + i + '"');
-    if (!s.custom) h += '<p class="small muted" style="margin:6px 0 0">' + esc(freqLabel(d.freq)) + ' · ' + esc(timesLabel(d.times)) + '</p>';
+    if (!s.custom) h += '<p class="small muted" style="margin:6px 0 0">' + esc(freqLabel(d.freq)) + ' · ' + esc(timesLabel(d.times)) + (d.timing.on ? ' · times vary by day / shift' : '') + '</p>';
     else {
       h += '<div class="stack" style="margin-top:8px">' + freqSelect(s.freq, 'data-sfreq="' + i + '"');
       if (s.freq.type === 'weekdays') h += dayChips(s.freq, 'dlg-sday', ' data-i="' + i + '"');
       if (s.freq.type === 'everyN') h += '<label class="f" style="max-width:220px"><span class="l">N (days, counted from this step’s first day)</span><input type="number" inputmode="numeric" min="2" step="1" data-sn="' + i + '" value="' + esc(s.freq.n) + '"></label>';
       h += '<div class="small muted">Doses per day</div>' + timeRows(s.times, function (j, f) { return 'data-stime="' + i + ':' + j + ':' + f + '"'; }, 'dlg-stime-del', ' data-i="' + i + '"');
       if (s.times.length < 6) h += '<div><button type="button" class="btn sm" data-action="dlg-stime-add" data-i="' + i + '">+ Add dose time</button></div>';
+      h += timingEditorHTML(s.timing || (s.timing = draftTiming(null)), s.times, String(i));
       h += '</div>';
     }
     h += '<div class="stack" style="margin-top:12px">';
@@ -1817,6 +2115,7 @@ const PepCore = (function () {
     if (d.freq.type === 'everyN') h += '<label class="f" style="max-width:220px"><span class="l">N (days, counted from the start date)</span><input type="number" inputmode="numeric" min="2" step="1" data-b="freqN" value="' + esc(d.freq.n) + '"></label>';
     h += '<div class="small muted">Doses per day</div>' + timeRows(d.times, function (j, f) { return 'data-time="' + j + ':' + f + '"'; }, 'dlg-time-del', '');
     if (d.times.length < 6) h += '<div><button type="button" class="btn sm" data-action="dlg-time-add">+ Add another dose time</button></div>';
+    h += timingEditorHTML(d.timing, d.times, 'p');
     h += '</div></div>';
     // Titration steps
     h += '<div class="stepbox"><div class="card-head" style="margin-bottom:6px"><h3>Titration steps</h3>' + seg('dlg-unit', [{ v: 'mcg', l: 'mcg' }, { v: 'mg', l: 'mg' }], d.doseUnit) + '</div>' +
@@ -1844,6 +2143,12 @@ const PepCore = (function () {
         else if (ds.sn) draft.steps[+ds.sn].freq.n = t.value;
         else if (ds.stime) { const s = parts(ds.stime); draft.steps[+s[0]].times[+s[1]][s[2]] = t.value; }
         else if (ds.time) { const s = parts(ds.time); draft.times[+s[0]][s[1]] = t.value; }
+        else if (ds.tt) {
+          const s = parts(ds.tt), slot = +s[s.length - 1], kind = s[1], key = s.slice(2, -1).join(':');
+          const tm = s[0] === 'p' ? draft.timing : draft.steps[+s[0]].timing;
+          if (!tm[kind][key]) tm[kind][key] = [];
+          tm[kind][key][slot] = t.value;
+        }
         else if (ds.dcomp) { const s = parts(ds.dcomp); draft.comps[+s[0]][s[1]] = t.value; }
         const w = $('#proto-warn'); if (w) w.innerHTML = protoWarnHTML(draft);
       },
@@ -1856,6 +2161,7 @@ const PepCore = (function () {
         } else if (k === 'doseBy') draft.doseBy = t.value;
         else if (k === 'syringeId') draft.syringeId = t.value;
         else if (k === 'freqType') { draft.freq.type = t.value; rerender(); }
+        else if (ds.tvary !== undefined) { const tm = ds.tvary === 'p' ? draft.timing : draft.steps[+ds.tvary].timing; tm.on = t.checked; rerender(); }
         else if (ds.sfreq !== undefined) { draft.steps[+ds.sfreq].freq.type = t.value; rerender(); }
         else if (ds.sflag !== undefined) {
           const s = draft.steps[+ds.sflag]; s.perSlot = t.checked;
@@ -1872,14 +2178,14 @@ const PepCore = (function () {
         if (a === 'dlg-step-add') { const last = draft.steps[draft.steps.length - 1]; const from = last ? (parseInt(last.to, 10) || 0) + 1 : 1; draft.steps.push(newStep(draft, from, Math.max(from, parseInt(draft.weeks, 10) || from))); }
         else if (a === 'dlg-step-del') draft.steps.splice(+d.i, 1);
         else if (a === 'dlg-step-sched') {
-          if (d.v === 'custom' && !step.custom) { step.custom = true; step.freq = clone(draft.freq); step.times = clone(draft.times); }
+          if (d.v === 'custom' && !step.custom) { step.custom = true; step.freq = clone(draft.freq); step.times = clone(draft.times); step.timing = clone(draft.timing); }
           else if (d.v === 'default') step.custom = false;
         }
         else if (a === 'dlg-sday') { const n = +d.v, i = step.freq.days.indexOf(n); if (i >= 0) step.freq.days.splice(i, 1); else step.freq.days.push(n); }
         else if (a === 'dlg-stime-add') step.times.push({ label: 'Dose ' + (step.times.length + 1), time: step.times.length === 1 ? '20:00' : '12:00' });
-        else if (a === 'dlg-stime-del') { step.times.splice(+d.j, 1); if (step.perSlot) step.slotDoses.splice(+d.j, 1); }
+        else if (a === 'dlg-stime-del') { step.times.splice(+d.j, 1); if (step.perSlot) step.slotDoses.splice(+d.j, 1); spliceTiming(step.timing, +d.j); }
         else if (a === 'dlg-time-add') draft.times.push({ label: draft.times.length === 1 ? 'PM' : 'Dose ' + (draft.times.length + 1), time: draft.times.length === 1 ? '20:00' : '12:00' });
-        else if (a === 'dlg-time-del') { draft.times.splice(+d.j, 1); draft.steps.forEach(function (s) { if (!s.custom && s.perSlot) s.slotDoses.splice(+d.j, 1); }); }
+        else if (a === 'dlg-time-del') { draft.times.splice(+d.j, 1); spliceTiming(draft.timing, +d.j); draft.steps.forEach(function (s) { if (!s.custom && s.perSlot) s.slotDoses.splice(+d.j, 1); }); }
         else if (a === 'dlg-comp-add') draft.comps.push({ name: '', mg: '' });
         else if (a === 'dlg-comp-del') { draft.comps.splice(+d.i, 1); draft.doseBy = 'c0'; }
         else if (a === 'dlg-day') { const n = +d.v, i = draft.freq.days.indexOf(n); if (i >= 0) draft.freq.days.splice(i, 1); else draft.freq.days.push(n); }
@@ -1903,6 +2209,7 @@ const PepCore = (function () {
   }
   const plannerActions = {
     'proto-new': function () { openProtocolEditor(null); },
+    'shift-setup': function () { openShiftSetup(); },
     'proto-edit': function (d) { openProtocolEditor(d.id); },
     'proto-dup': function (d) {
       const p = state.protocols.find(function (x) { return x.id === d.id; }); if (!p) return;
@@ -2033,7 +2340,7 @@ const PepCore = (function () {
     const f = [];
     for (let i = 0; i < 4; i++) {
       const c = comps[i] || {};
-      const row = [{ type: 'text', name: 'cn' + i, label: i === 0 ? 'Peptide 1 name' : 'Peptide ' + (i + 1) + (i < 2 ? ' (blends)' : ' (optional)'), value: c.name || '' },
+      const row = [{ type: 'text', name: 'cn' + i, list: 'pep-names', label: i === 0 ? 'Peptide 1 name' : 'Peptide ' + (i + 1) + (i < 2 ? ' (blends)' : ' (optional)'), value: c.name || '' },
         { type: 'number', name: 'cm' + i, label: 'Amount (mg)', value: c.mg === undefined ? '' : c.mg }];
       if (withRemaining) row.push({ type: 'number', name: 'cr' + i, label: 'Remaining (mg)', value: c.remaining === undefined ? '' : Math.round(c.remaining * 1e6) / 1e6 });
       f.push({ row: row });
@@ -2414,7 +2721,8 @@ const PepCore = (function () {
         '<p class="small"><strong>Good to know:</strong> browser notifications only fire while the app is open or has been used recently, because a web app cannot run a timer once your phone has put it to sleep. For reminders that always arrive, even when the app is closed, use the calendar export, which works anytime.</p>' +
         '<div class="row"><button type="button" class="btn primary" data-action="dlg-notify-ics">Add dose reminders to calendar</button></div>' +
         '<label class="chk"><input type="checkbox" name="calIncludeDose"' + (s.calIncludeDose ? ' checked' : '') + '> Include my planned dose amounts in the calendar events</label>' +
-        '<p class="small muted">Downloads an .ics file with an alarm for every planned dose (every peptide, AM and PM) from today to the end of each active cycle. Open it on your phone or PC to add it to your calendar. Re-export after you change a protocol.</p></div>' +
+        '<p class="small muted">Downloads an .ics file with an alarm for every planned dose (every peptide, AM and PM, at that day’s shift or weekday time) from today to the end of each active cycle. Open it on your phone or PC to add it to your calendar. Re-export after you change a protocol or your shifts.</p></div>' +
+      '<div class="callout"><strong class="lead">Shifts &amp; day types</strong><p class="small">' + (state.shifts.enabled ? 'On: ' + esc(state.shifts.types.map(function (t) { return t.name; }).join(', ')) + '.' : 'Off: dose times are the same every day.') + ' Lets a protocol use different dose times on different shifts or weekdays.</p><div class="row"><button type="button" class="btn" data-action="dlg-shift-setup">Shifts &amp; day types…</button></div></div>' +
       '<div class="callout"><strong class="lead">Your data</strong><p class="small">Everything is stored only in this browser on this device (localStorage). Clearing site data or switching browser/URL loses it, so export a backup now and then. ' + 'Last backup: ' + (state.meta.lastExport ? esc(new Date(state.meta.lastExport).toLocaleString()) : 'never') + '.</p><div class="row"><button type="button" class="btn" data-action="export">⬇ Export JSON</button><button type="button" class="btn" data-action="import">⬆ Import JSON…</button></div></div>' +
       '<div class="row"><button type="button" class="btn" data-action="load-sample">Load demo data</button><button type="button" class="btn danger" data-action="reset-all">Erase everything</button></div>' +
       '<div class="callout"><strong class="lead">Math tool only</strong><p class="small">' + esc(DISCLAIMER) + '</p></div></div>';
@@ -2430,7 +2738,7 @@ const PepCore = (function () {
         else if (e.target.name === 'notifyLeadMin') { const v = parseInt(e.target.value, 10); s.notifyLeadMin = Number.isFinite(v) && v >= 0 ? Math.min(v, 720) : 0; save(); }
         else if (e.target.name === 'calIncludeDose') { s.calIncludeDose = e.target.checked; save(); }
       },
-      click: function (a) { if (a === 'dlg-notify-test') sendTestNotification(); else if (a === 'dlg-notify-ics') downloadCalendar(); },
+      click: function (a) { if (a === 'dlg-notify-test') sendTestNotification(); else if (a === 'dlg-notify-ics') downloadCalendar(); else if (a === 'dlg-shift-setup') openShiftSetup(); },
     });
   }
   function makeSample() {
@@ -2513,6 +2821,15 @@ const PepCore = (function () {
   document.addEventListener('change', function (e) {
     if (e.target.closest('#dlg')) return;
     if (e.target.hasAttribute('data-date-input')) { if (C.isYmd(e.target.value)) { ui.date = e.target.value; render(); } return; }
+    if (e.target.hasAttribute('data-shift-pick')) {
+      const date = e.target.dataset.date, v = e.target.value, sh = state.shifts;
+      if (!C.isYmd(date)) return;
+      if (v === '') delete sh.dates[date]; else sh.dates[date] = v;
+      save(); render();
+      const cur = C.shiftOn(state, date);
+      toast((cur && cur.type ? cur.type.name : 'No shift') + ' · dose times updated for ' + (date === today() ? 'today' : fmtDate(date)));
+      return;
+    }
     if (e.target.hasAttribute('data-inj-pick')) {
       const p = state.protocols.find(function (x) { return x.id === e.target.dataset.pid; });
       if (p && C.syringeTypeById(state, e.target.value)) { C.rememberInj(state, p, e.target.value); save(); render(); toast('Syringe for ' + p.name + ': ' + C.syringeLabel(C.syringeTypeById(state, e.target.value))); }
